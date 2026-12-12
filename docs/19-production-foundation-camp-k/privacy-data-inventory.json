@@ -5,7 +5,7 @@
   "specGap": "SPEC-GAP-0105",
   "hardeningScope": "R16-01..R16-05",
   "sourceSymbol": "aiagent_core.privacy.PRIVACY_DATA_INVENTORY",
-  "generatedAtUtc": "2026-12-12T04:18:19Z",
+  "generatedAtUtc": "2026-12-12T05:24:43Z",
   "totalStores": 24,
   "countsByStorageKind": {
     "audit_log": 1,
@@ -441,7 +441,7 @@
         "agent.memory_extraction_executions"
       ],
       "secret_redaction_rule": "exclude_derived_embedding_vectors",
-      "description": "Mem0 derived semantic embedding vectors and index cursors (purged by ops/indexer upon memory revocation).",
+      "description": "Mem0 derived semantic embedding vectors and index cursors (deleted directly when permitted or purged via delete index jobs and cursor invalidation during erasure).",
       "exportMode": "excluded_derived_index",
       "erasureMode": "delete",
       "retentionSupported": false,

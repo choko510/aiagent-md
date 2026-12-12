@@ -18,6 +18,5 @@ pub use v2_renderer::{
 };
 
 pub use privacy_settings::{
-    SettingsPrivacyDraft, SettingsPrivacyEvents, SettingsPrivacyPanel,
-    render_settings_section_bar,
+    SettingsPrivacyDraft, SettingsPrivacyEvents, SettingsPrivacyPanel, render_settings_section_bar,
 };

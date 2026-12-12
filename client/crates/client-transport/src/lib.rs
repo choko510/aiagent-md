@@ -8,9 +8,9 @@ pub mod error;
 /// New product code should use [`product_http::ProductClient`] on native targets.
 pub mod http;
 pub mod observe_ws;
+pub mod privacy;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub mod product_http;
-pub mod privacy;
 pub mod profiles;
 pub mod remote_devices;
 pub mod routes;

@@ -10,7 +10,7 @@ pub mod multimodal;
 pub mod settings;
 
 use client_core::{ProductWorkspaceState, WorkspaceTab};
-use client_view_model::escape_html;
+use client_view_model::{PrivacyControlViewModel, PrivacyViewModelState, escape_html};
 
 pub use console::{
     ALL_CONSOLE_SUBTABS, apply_console_subtab_payload, console_subtab_route,
@@ -43,6 +43,28 @@ pub fn render_workspace_hub_html(
     revocation_epoch: u64,
     theme_label: &str,
     ws: &ProductWorkspaceState,
+) -> String {
+    let mut default_privacy = PrivacyViewModelState::new();
+    default_privacy.set_privacy_admin(ws.privacy_admin);
+    let privacy_vm = default_privacy.project();
+    render_workspace_hub_html_with_privacy(
+        workspace_label,
+        session_epoch,
+        revocation_epoch,
+        theme_label,
+        ws,
+        &privacy_vm,
+    )
+}
+
+#[must_use]
+pub fn render_workspace_hub_html_with_privacy(
+    workspace_label: &str,
+    session_epoch: u64,
+    revocation_epoch: u64,
+    theme_label: &str,
+    ws: &ProductWorkspaceState,
+    privacy_vm: &PrivacyControlViewModel,
 ) -> String {
     let ws_name = if workspace_label.is_empty() {
         "(default)"
@@ -144,12 +166,13 @@ pub fn render_workspace_hub_html(
     }
 
     let body_html = match ws.active_tab {
-        WorkspaceTab::Settings => settings::render_settings_tab_html(
+        WorkspaceTab::Settings => settings::render_settings_tab_html_with_privacy(
             ws_name,
             session_epoch,
             revocation_epoch,
             theme_label,
             ws,
+            privacy_vm,
         ),
         WorkspaceTab::Console => console::render_console_tab_html(ws),
         WorkspaceTab::Marketplace | WorkspaceTab::Installed => {
@@ -290,5 +313,57 @@ mod tests {
         );
         assert_eq!(cat.len(), 1);
         assert_eq!(cat[0].name, "Ext 1");
+    }
+
+    #[test]
+    fn web_settings_mounts_privacy_section_and_honors_deep_links() {
+        let mut ctrl = WebAppController::new();
+        ctrl.state.workspace.active_tab = WorkspaceTab::Settings;
+
+        // Default Settings view renders section switcher with General + Privacy buttons
+        let general_html = ctrl.render_workspace_body_html();
+        assert!(general_html.contains("data-testid=\"settings-section-tabs\""));
+        assert!(general_html.contains("data-settings-section-tab=\"general\""));
+        assert!(general_html.contains("data-settings-section-tab=\"privacy\""));
+        assert!(general_html.contains("data-active-settings-section=\"general\""));
+        assert!(!general_html.contains("id=\"v8-settings-privacy\""));
+
+        // Direct controller navigation opens Settings -> Privacy
+        ctrl.open_privacy_settings();
+        let privacy_html = ctrl.render_workspace_body_html();
+        assert!(privacy_html.contains("data-active-settings-section=\"privacy\""));
+        assert!(privacy_html.contains("id=\"v8-settings-privacy\""));
+        assert!(privacy_html.contains("data-privacy-panel=\"dsar\""));
+        assert!(privacy_html.contains("data-privacy-panel=\"erasure\""));
+        assert!(!privacy_html.contains("style="));
+        assert!(!privacy_html.contains("<script"));
+
+        // Deep links (?tab=settings&section=privacy, ?tab=privacy, ?section=dsar)
+        for query in [
+            "?tab=settings&section=privacy",
+            "?tab=privacy",
+            "?section=dsar",
+        ] {
+            let mut deep = WebAppController::new();
+            let _ = deep.apply_legacy_url_query(query);
+            assert_eq!(deep.state.workspace.active_tab, WorkspaceTab::Settings);
+            assert_eq!(
+                deep.state.workspace.active_settings_section,
+                client_core::SettingsSectionId::Privacy
+            );
+            let html = deep.render_workspace_body_html();
+            assert!(
+                html.contains("id=\"v8-settings-privacy\""),
+                "query {query} must render #v8-settings-privacy"
+            );
+        }
+
+        // Role-aware admin controls respect workspace.privacy_admin
+        let mut admin_ctrl = WebAppController::new();
+        admin_ctrl.state.workspace.set_privacy_admin(true);
+        admin_ctrl.open_privacy_settings();
+        let admin_html = admin_ctrl.render_workspace_body_html();
+        assert!(!privacy_html.contains("data-privacy-action=\"retention-gc-run\""));
+        assert!(admin_html.contains("data-privacy-action=\"retention-gc-run\""));
     }
 }

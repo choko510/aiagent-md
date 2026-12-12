@@ -468,7 +468,7 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
             "agent.memory_extraction_executions",
         ),
         secret_redaction_rule="exclude_derived_embedding_vectors",  # noqa: S106
-        description="Mem0 derived semantic embedding vectors and index cursors (purged by ops/indexer upon memory revocation).",
+        description="Mem0 derived semantic embedding vectors and index cursors (deleted directly when permitted or purged via delete index jobs and cursor invalidation during erasure).",
     ),
     PrivacyStoreDescriptor(
         store_id="pg_connector_credentials",
@@ -675,6 +675,44 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         secret_redaction_rule="strip_confirm_token_sha256",  # noqa: S106
         description="Durable DSAR export, erasure step plans, legal holds, retention policies, and cursor state.",
     ),
+)
+
+
+DSAR_EXPORT_STORE_KEYS: dict[str, str] = {
+    "pg_workspaces": "workspaces",
+    "pg_ui_messages": "messages",
+    "pg_ui_notes": "notes",
+    "pg_tasks": "tasks",
+    "pg_task_goal_revisions": "task_goal_revisions",
+    "pg_runs": "runs",
+    "pg_persistent_goals": "persistent_goals",
+    "pg_intel_evidence": "intel_evidence",
+    "pg_domain_events": "domain_events",
+    "pg_web_extraction_artifacts": "web_extraction_artifacts",
+    "pg_generated_artifacts": "generated_artifacts",
+    "pg_mmi_artifacts": "mmi_artifacts",
+    "pg_memory_records": "memory_records",
+    "pg_connector_credentials": "connector_credentials",
+    "pg_browser_sessions": "browser_sessions",
+    "pg_event_subscriptions_and_watches": "event_subscriptions_and_watches",
+    "pg_devices": "devices",
+    "pg_notifications_and_outbox": "notifications_and_outbox",
+    "pg_privacy_erasure_tombstones": "privacy_erasure_tombstones",
+    "pg_audit_records": "audit_records",
+    "pg_privacy_jobs": "privacy_jobs",
+}
+
+ERASABLE_STORE_IDS: frozenset[str] = frozenset(
+    {
+        "pg_ui_messages",
+        "pg_ui_notes",
+        "pg_web_extraction_artifacts",
+        "pg_generated_artifacts",
+        "pg_mmi_artifacts",
+        "pg_memory_records",
+        "pg_memory_semantic_vectors",
+        "blob_store_artifacts",
+    }
 )
 
 
@@ -984,6 +1022,15 @@ def _iter_paged(
         if len(rows) < batch_size:
             break
         offset += len(rows)
+
+
+def _can_query_table(conn: psycopg.Connection[Row], qualified_table: str, privilege: str = "SELECT") -> bool:
+    """Return True if the active PostgreSQL role holds `privilege` on `qualified_table`."""
+    row = conn.execute(
+        "SELECT has_table_privilege(current_user, %s, %s) AS allowed",
+        (qualified_table, privilege),
+    ).fetchone()
+    return bool(row and row["allowed"])
 
 
 def _discover_subject_blobs(
@@ -1540,6 +1587,7 @@ class PrivacyService:
                 batch_size=batch_size,
             ):
                 yield "notes", [_scrub_secrets(dict(r)) for r in page]
+        conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
 
         # 5. Domain events
         if subject_type == "user":
@@ -1701,6 +1749,306 @@ class PrivacyService:
         ):
             yield "privacy_jobs", [_scrub_secrets(_serialize_job(r)) for r in page]
 
+        # 10. Erasure tombstones (pg_privacy_erasure_tombstones)
+        if _can_query_table(conn, "agent.privacy_erasure_tombstones", "SELECT"):
+            if subject_type == "tenant":
+                tomb_sql = """
+                    SELECT id, tenant_id, subject_type, subject_id, store_id,
+                           erased_at, job_id, receipt_sha256
+                    FROM agent.privacy_erasure_tombstones
+                    WHERE tenant_id = %s
+                    ORDER BY erased_at ASC, id ASC
+                """
+                tomb_params: tuple[Any, ...] = (tenant_id,)
+            else:
+                tomb_sql = """
+                    SELECT id, tenant_id, subject_type, subject_id, store_id,
+                           erased_at, job_id, receipt_sha256
+                    FROM agent.privacy_erasure_tombstones
+                    WHERE tenant_id = %s AND subject_type = %s AND subject_id = %s
+                    ORDER BY erased_at ASC, id ASC
+                """
+                tomb_params = (tenant_id, subject_type, subject_id)
+            for page in _iter_paged(conn, tomb_sql, tomb_params, batch_size=batch_size):
+                yield "privacy_erasure_tombstones", [_scrub_secrets(dict(r)) for r in page]
+
+        # 11. Persistent goals (pg_persistent_goals)
+        if _can_query_table(conn, "agent.persistent_goals", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, objective,
+                       constraints_json, budget_micro_usd, reserved_micro_usd,
+                       spent_micro_usd, progress, revision, state, active_task_id,
+                       goal_kind, target_cycles, completed_cycles, priority,
+                       next_eval_at, deadline_at, created_at, updated_at
+                FROM agent.persistent_goals
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield "persistent_goals", [_scrub_secrets(dict(r)) for r in page]
+
+        # 12. Intelligence assessments & evidence (pg_intel_evidence)
+        if _can_query_table(conn, "agent.intel_assessments", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, kind, entity_id,
+                       mapping_revision, input_digest, status, payload_json,
+                       stale_reason, invalidated_at, created_at
+                FROM agent.intel_assessments
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield "intel_evidence", [_scrub_secrets(dict(r)) for r in page]
+
+        # 13. Event subscriptions & automation watches (pg_event_subscriptions_and_watches; secrets excluded)
+        if _can_query_table(conn, "agent.event_subscriptions", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, subscription_ref,
+                       provider, transport, provider_stable_identity, display_hint,
+                       event_types_json, filter_rules_json, goal_template, profile_code,
+                       purpose, consent_ref, status, eligibility_state, revision,
+                       generation, last_delivery_at, last_dispatch_at, last_error_code,
+                       created_at, updated_at, revoked_at
+                FROM agent.event_subscriptions
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "event_subscriptions_and_watches",
+                    [_scrub_secrets({"record_kind": "event_subscription", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.automation_watches", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, watch_id, owner_user_id, workspace_id, revision,
+                       max_occurrences, timezone_id, start_utc, active, target_url,
+                       profile_code, auto_dispatch_enabled, created_at, updated_at
+                FROM agent.automation_watches
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, watch_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "event_subscriptions_and_watches",
+                    [_scrub_secrets({"record_kind": "automation_watch", **dict(r)}) for r in page],
+                )
+
+        # 14. Connector credentials metadata (pg_connector_credentials; metadata-only, NEVER secrets)
+        if _can_query_table(conn, "agent.connector_connections", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, provider_id,
+                       bound_origin, granted_scopes, status, enabled,
+                       last_error_code, last_health_at, last_observed_at,
+                       version, created_at, updated_at, revoked_at
+                FROM agent.connector_connections
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "connector_credentials",
+                    [_scrub_secrets({"record_kind": "connector_connection", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.connector_credential_refs", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, owner_user_id, workspace_id, provider_id,
+                       bound_origin, granted_scopes, state,
+                       expires_at, created_at, updated_at, revoked_at
+                FROM agent.connector_credential_refs
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, provider_id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "connector_credentials",
+                    [_scrub_secrets({"record_kind": "connector_credential_ref", **dict(r)}) for r in page],
+                )
+
+        # 15. Browser sessions & learned actions (pg_browser_sessions; encrypted storage state excluded)
+        if _can_query_table(conn, "agent.browser_sessions", "SELECT"):
+            if subject_type == "user":
+                bs_sql = """
+                    SELECT tenant_id, id, owner_user_id, task_id, run_id, goal_revision,
+                           mode, state, generation, current_url, takeover_reason,
+                           created_at, updated_at, closed_at
+                    FROM agent.browser_sessions
+                    WHERE tenant_id = %s AND owner_user_id = %s
+                    ORDER BY created_at ASC, id ASC
+                """
+                bs_params: tuple[Any, ...] = (tenant_id, subject_id)
+            elif subject_type == "workspace":
+                if task_ids:
+                    bs_sql = """
+                        SELECT tenant_id, id, owner_user_id, task_id, run_id, goal_revision,
+                               mode, state, generation, current_url, takeover_reason,
+                               created_at, updated_at, closed_at
+                        FROM agent.browser_sessions
+                        WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
+                        ORDER BY created_at ASC, id ASC
+                    """
+                    bs_params = (tenant_id, task_ids)
+                else:
+                    bs_sql = ""
+                    bs_params = ()
+            else:
+                bs_sql = """
+                    SELECT tenant_id, id, owner_user_id, task_id, run_id, goal_revision,
+                           mode, state, generation, current_url, takeover_reason,
+                           created_at, updated_at, closed_at
+                    FROM agent.browser_sessions
+                    WHERE tenant_id = %s
+                    ORDER BY created_at ASC, id ASC
+                """
+                bs_params = (tenant_id,)
+            if bs_sql:
+                for page in _iter_paged(conn, bs_sql, bs_params, batch_size=batch_size):
+                    yield (
+                        "browser_sessions",
+                        [_scrub_secrets({"record_kind": "browser_session", **dict(r)}) for r in page],
+                    )
+
+        if _can_query_table(conn, "agent.learned_browser_actions", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, origin,
+                       action_name, dom_fingerprint, active, expires_at,
+                       created_at, updated_at
+                FROM agent.learned_browser_actions
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "browser_sessions",
+                    [_scrub_secrets({"record_kind": "learned_browser_action", **dict(r)}) for r in page],
+                )
+
+        # 16. Devices & consents (pg_devices; pairing tokens and public key digests excluded)
+        if _can_query_table(conn, "agent.device_identities", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, device_id,
+                       display_name, origin, online, paused, emergency_stopped,
+                       revoked, last_seen_at, created_at, updated_at
+                FROM agent.device_identities
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield "devices", [_scrub_secrets({"record_kind": "device_identity", **dict(r)}) for r in page]
+
+        if _can_query_table(conn, "agent.device_consents", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, device_id,
+                       capability_kind, target_scope_json, granted, consent_version,
+                       expires_at, revoked_at, updated_at
+                FROM agent.device_consents
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY updated_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield "devices", [_scrub_secrets({"record_kind": "device_consent", **dict(r)}) for r in page]
+
+        # 17. Notifications & outbox metadata (pg_notifications_and_outbox; secrets excluded)
+        if _can_query_table(conn, "agent.notification_bindings", "SELECT"):
+            for page in _iter_paged(
+                conn,
+                f"""
+                SELECT tenant_id, id, owner_user_id, workspace_id, channel, label,
+                       destination_scheme, destination_host, destination_port,
+                       redacted_target, binding_version, consent_granted,
+                       consent_version, quiet_start_hour, quiet_end_hour,
+                       timezone_id, opted_out_at, revoked_at, created_at, updated_at
+                FROM agent.notification_bindings
+                WHERE tenant_id = %s{art_pred}
+                ORDER BY created_at ASC, id ASC
+                """,
+                (tenant_id, *art_extra),
+                batch_size=batch_size,
+            ):
+                yield (
+                    "notifications_and_outbox",
+                    [_scrub_secrets({"record_kind": "notification_binding", **dict(r)}) for r in page],
+                )
+
+        if _can_query_table(conn, "agent.notification_digest_queue", "SELECT"):
+            if subject_type == "user":
+                nd_sql = """
+                    SELECT tenant_id, id, owner_user_id, destination_id, intent,
+                           title, body, user_required, action, priority,
+                           suppression_reason, expires_at, created_at, flushed_at
+                    FROM agent.notification_digest_queue
+                    WHERE tenant_id = %s AND owner_user_id = %s
+                    ORDER BY created_at ASC, id ASC
+                """
+                nd_params: tuple[Any, ...] = (tenant_id, subject_id)
+            elif subject_type == "workspace":
+                if owner_ids:
+                    nd_sql = """
+                        SELECT tenant_id, id, owner_user_id, destination_id, intent,
+                               title, body, user_required, action, priority,
+                               suppression_reason, expires_at, created_at, flushed_at
+                        FROM agent.notification_digest_queue
+                        WHERE tenant_id = %s AND owner_user_id = ANY(%s::uuid[])
+                        ORDER BY created_at ASC, id ASC
+                    """
+                    nd_params = (tenant_id, owner_ids)
+                else:
+                    nd_sql = ""
+                    nd_params = ()
+            else:
+                nd_sql = """
+                    SELECT tenant_id, id, owner_user_id, destination_id, intent,
+                           title, body, user_required, action, priority,
+                           suppression_reason, expires_at, created_at, flushed_at
+                    FROM agent.notification_digest_queue
+                    WHERE tenant_id = %s
+                    ORDER BY created_at ASC, id ASC
+                """
+                nd_params = (tenant_id,)
+            if nd_sql:
+                for page in _iter_paged(conn, nd_sql, nd_params, batch_size=batch_size):
+                    yield (
+                        "notifications_and_outbox",
+                        [_scrub_secrets({"record_kind": "notification_digest_queue", **dict(r)}) for r in page],
+                    )
+
     def execute_dsar_export_job(
         self,
         tenant_id: str,
@@ -1814,22 +2162,8 @@ class PrivacyService:
             tmp_path = target_dir / f"{jid}.jsonl.gz.tmp"
             final_path = target_dir / f"{jid}.jsonl.gz"
 
-            record_counts: dict[str, int] = {
-                "workspaces": 0,
-                "tasks": 0,
-                "task_goal_revisions": 0,
-                "runs": 0,
-                "messages": 0,
-                "notes": 0,
-                "domain_events": 0,
-                "web_extraction_artifacts": 0,
-                "generated_artifacts": 0,
-                "mmi_artifacts": 0,
-                "memory_records": 0,
-                "audit_records": 0,
-                "legal_holds": 0,
-                "privacy_jobs": 0,
-            }
+            record_counts: dict[str, int] = {store_key: 0 for store_key in DSAR_EXPORT_STORE_KEYS.values()}
+            record_counts["legal_holds"] = 0
             seen_stores: set[str] = set()
             processed_records = 0
             uncompressed_bytes = 0
@@ -2269,6 +2603,7 @@ class PrivacyService:
                 "generated_artifacts": 0,
                 "mmi_artifacts": 0,
                 "memory_records": 0,
+                "memory_semantic_vectors": 0,
             }
             storage_keys: list[str] = []
 
@@ -2326,6 +2661,26 @@ class PrivacyService:
                     (tid, o_id, t_id),
                 ).fetchone()
                 counts["memory_records"] += int(mem_row["cnt"]) if mem_row else 0
+                if _can_query_table(conn, "agent.memory_semantic_vectors", "SELECT"):
+                    vec_row = conn.execute(
+                        """
+                        SELECT count(*) AS cnt
+                        FROM agent.memory_semantic_vectors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tid, o_id, t_id),
+                    ).fetchone()
+                    counts["memory_semantic_vectors"] += int(vec_row["cnt"]) if vec_row else 0
+                elif _can_query_table(conn, "agent.memory_index_cursors", "SELECT"):
+                    cur_row = conn.execute(
+                        """
+                        SELECT count(*) AS cnt
+                        FROM agent.memory_index_cursors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tid, o_id, t_id),
+                    ).fetchone()
+                    counts["memory_semantic_vectors"] += int(cur_row["cnt"]) if cur_row else 0
 
             blob_files = _discover_subject_blobs(blob_root, tid, stype, sid, storage_keys)
             blob_count = len(blob_files)
@@ -3131,6 +3486,7 @@ class PrivacyService:
             # Step 6: pg_memory_records
             mem_del = 0
             mem_rem = 0
+            revoked_memories: list[tuple[str, str, str, int]] = []
             task_rows = self._list_subject_tasks(conn, tid, stype, sid)
             for trow in task_rows:
                 t_id = str(trow["id"])
@@ -3138,17 +3494,20 @@ class PrivacyService:
                 conn.execute("SELECT set_config('aiagent.memory_tenant', %s, true)", (tid,))
                 conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
                 conn.execute("SELECT set_config('aiagent.memory_task', %s, true)", (t_id,))
-                cur_mem = conn.execute(
+                rev_rows = conn.execute(
                     """
                     UPDATE agent.memory_records
                     SET revoked_at = now(),
                         revision = revision + 1,
                         updated_at = now()
                     WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
+                    RETURNING id, revision
                     """,
                     (tid, o_id, t_id),
-                )
-                mem_del += max(0, cur_mem.rowcount)
+                ).fetchall()
+                mem_del += len(rev_rows)
+                for rr in rev_rows:
+                    revoked_memories.append((o_id, t_id, str(rr["id"]), int(rr["revision"])))
                 vr_mem = conn.execute(
                     """
                     SELECT count(*) AS cnt FROM agent.memory_records
@@ -3169,7 +3528,137 @@ class PrivacyService:
                 verified_count=mem_rem,
             )
 
-            # Step 7: blob_store_artifacts (recorded as 'pending' for post-commit execution)
+            # Step 7: pg_memory_semantic_vectors (direct DELETE when permitted; otherwise cancel pending jobs,
+            # enqueue delete index jobs for revoked records, and invalidate index cursors under RLS)
+            vec_del = 0
+            vec_rem = 0
+            can_direct_delete_vectors = _can_query_table(conn, "agent.memory_semantic_vectors", "DELETE")
+            for trow in task_rows:
+                t_id = str(trow["id"])
+                o_id = str(trow["owner_user_id"])
+                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
+                conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+                if can_direct_delete_vectors:
+                    cur_vec = conn.execute(
+                        """
+                        DELETE FROM agent.memory_semantic_vectors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tid, o_id, t_id),
+                    )
+                    vec_del += max(0, cur_vec.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_cursors", "DELETE"):
+                        cur_ic = conn.execute(
+                            """
+                            DELETE FROM agent.memory_index_cursors
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                            """,
+                            (tid, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_ic.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_jobs", "DELETE"):
+                        cur_ij = conn.execute(
+                            """
+                            DELETE FROM agent.memory_index_jobs
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                            """,
+                            (tid, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_ij.rowcount)
+                    vr_vec = conn.execute(
+                        """
+                        SELECT count(*) AS cnt FROM agent.memory_semantic_vectors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tid, o_id, t_id),
+                    ).fetchone()
+                    vec_rem += int(vr_vec["cnt"]) if vr_vec else 0
+                else:
+                    if _can_query_table(conn, "agent.memory_index_jobs", "UPDATE"):
+                        cur_cancel = conn.execute(
+                            """
+                            UPDATE agent.memory_index_jobs
+                            SET status = 'rejected_stale',
+                                last_error_code = 'PRIVACY_ERASURE',
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                completed_at = now(),
+                                updated_at = now()
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                              AND job_kind IN ('upsert', 'reindex')
+                              AND status IN ('pending', 'processing')
+                            """,
+                            (tid, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_cancel.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_cursors", "UPDATE"):
+                        cur_cur = conn.execute(
+                            """
+                            UPDATE agent.memory_index_cursors
+                            SET rebuild_requested_at = now(),
+                                status = 'degraded',
+                                last_error_code = 'PRIVACY_ERASURE',
+                                updated_at = now()
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                              AND status <> 'degraded'
+                            """,
+                            (tid, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_cur.rowcount)
+            if (
+                not can_direct_delete_vectors
+                and revoked_memories
+                and _can_query_table(conn, "agent.memory_index_jobs", "INSERT")
+                and _can_query_table(conn, "agent.memory_scope_epochs", "SELECT")
+            ):
+                for o_id, t_id, mem_id, new_rev in revoked_memories:
+                    conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
+                    conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+                    ep_row = conn.execute(
+                        """
+                        SELECT source_epoch
+                        FROM agent.memory_scope_epochs
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tid, o_id, t_id),
+                    ).fetchone()
+                    if ep_row is not None:
+                        cur_ins = conn.execute(
+                            """
+                            INSERT INTO agent.memory_index_jobs (
+                                tenant_id, id, owner_user_id, task_id, memory_id,
+                                job_kind, target_revision, target_source_epoch,
+                                restore_incarnation, embedding_model_version,
+                                status, dedupe_key
+                            )
+                            VALUES (%s, %s, %s, %s, %s, 'delete', %s, %s, 1, 'privacy-erasure', 'pending', %s)
+                            ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
+                            """,
+                            (
+                                tid,
+                                uuid7(),
+                                o_id,
+                                t_id,
+                                mem_id,
+                                max(1, new_rev),
+                                max(1, int(ep_row["source_epoch"])),
+                                f"privacy_erasure:{jid}:{mem_id}:{new_rev}",
+                            ),
+                        )
+                        vec_del += max(0, cur_ins.rowcount)
+            self._upsert_erasure_step(
+                conn,
+                tenant_id=tid,
+                job_id=jid,
+                store_id="pg_memory_semantic_vectors",
+                store_kind="postgres",
+                status="completed" if vec_rem == 0 else "retryable",
+                attempt_count=1,
+                deleted_count=vec_del,
+                verified_count=vec_rem,
+            )
+
+            # Step 8: blob_store_artifacts (recorded as 'pending' for post-commit execution)
             pending_rel: list[str] = []
             if blob_root is not None:
                 resolved_root = blob_root.resolve()

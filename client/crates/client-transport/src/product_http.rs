@@ -33,9 +33,6 @@ use crate::dto::{
     WatchDto,
 };
 use crate::error::{TransportError, redact_secret_text};
-use crate::profiles::{
-    ConnectivityDiagnostics, ServerDiscoveryDocument, validate_discovery_origin,
-};
 use crate::privacy::{
     CreateLegalHoldRequest, DsarCancelResponse, DsarDownloadResponse, DsarExportRequest,
     DsarExportResponse, ErasureConfirmRequest, ErasureConfirmResponse, ErasurePreviewRequest,
@@ -44,6 +41,9 @@ use crate::privacy::{
     PrivacyJobsListResponse, ReleaseLegalHoldResponse, RetentionPoliciesListResponse,
     RetentionPolicySummary, RunRetentionGcRequest, RunRetentionGcResponse,
     UpdateRetentionPolicyRequest,
+};
+use crate::profiles::{
+    ConnectivityDiagnostics, ServerDiscoveryDocument, validate_discovery_origin,
 };
 use crate::remote_devices::{
     DeviceCapabilitiesDto, DeviceConsentEnvelopeDto, DeviceConsentUpdateRequestDto,
@@ -57,8 +57,7 @@ use crate::routes::{
     ROUTE_DEVICES_PAIR_ATTACH, ROUTE_DEVICES_PAIR_START, ROUTE_PRIVACY_DSAR_EXPORT,
     ROUTE_PRIVACY_ERASURE_PREVIEW, ROUTE_PRIVACY_INVENTORY, ROUTE_PRIVACY_JOBS,
     ROUTE_PRIVACY_LEGAL_HOLDS, ROUTE_PRIVACY_RETENTION_GC_RUN, ROUTE_PRIVACY_RETENTION_POLICIES,
-    ROUTE_TASKS,
-    ROUTE_WELL_KNOWN_DISCOVERY,
+    ROUTE_TASKS, ROUTE_WELL_KNOWN_DISCOVERY,
 };
 use crate::secret_store::{
     SECRET_KEY_BEARER_TOKEN, SECRET_KEY_CSRF_TOKEN, SECRET_KEY_SESSION_COOKIE, SecretStore,
@@ -1591,7 +1590,10 @@ impl ProductClient {
     }
 
     /// `GET /v1/privacy/jobs/{job_id}`
-    pub fn get_privacy_job(&self, job_id: &str) -> Result<PrivacyJobDetailResponse, TransportError> {
+    pub fn get_privacy_job(
+        &self,
+        job_id: &str,
+    ) -> Result<PrivacyJobDetailResponse, TransportError> {
         validate_path_id(job_id, "job_id")?;
         self.get_json(&format!("{ROUTE_PRIVACY_JOBS}/{job_id}"))
     }

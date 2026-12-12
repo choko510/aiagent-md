@@ -172,10 +172,9 @@ impl SettingsPrivacyPanel {
                 }
                 ui.text_edit_singleline(&mut draft.subject_id);
                 if ui.button("Request DSAR Export").clicked() {
-                    match state.trigger_dsar_export(
-                        draft.subject_type.clone(),
-                        draft.subject_id.clone(),
-                    ) {
+                    match state
+                        .trigger_dsar_export(draft.subject_type.clone(), draft.subject_id.clone())
+                    {
                         Ok(intent) => events.emitted_intents.push(intent),
                         Err(err) => events.validation_error = Some(err),
                     }
@@ -200,9 +199,7 @@ impl SettingsPrivacyPanel {
                     progress_pct,
                     cancelable,
                 } => {
-                    let pct = progress_pct
-                        .map(|p| format!(" ({p}%)"))
-                        .unwrap_or_default();
+                    let pct = progress_pct.map(|p| format!(" ({p}%)")).unwrap_or_default();
                     ui.horizontal(|ui| {
                         ui.colored_label(
                             tone_color(PrivacyBadgeTone::Info),

@@ -204,9 +204,9 @@ fn erasure_preview_and_confirm_redact_confirm_token_in_debug() {
 fn product_client_executes_privacy_lifecycle_endpoints_and_fail_closes_invalid_writes() {
     let job_id = "01950000-0000-7000-8000-000000000202";
     let (base_url, handle) = spawn_test_server(9, move |method, path, headers, body| {
-        let has_auth = headers
-            .iter()
-            .any(|(k, v)| k.eq_ignore_ascii_case("authorization") && v == "Bearer aiag_privacy_tok");
+        let has_auth = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("authorization") && v == "Bearer aiag_privacy_tok"
+        });
         assert!(has_auth, "missing bearer auth header on {method} {path}");
 
         match (method, path) {
@@ -404,7 +404,10 @@ fn r16_async_dsar_partial_erasure_and_admin_endpoints_work_end_to_end() {
         route_privacy_erasure_retry,
     };
 
-    assert_eq!(ROUTE_PRIVACY_RETENTION_GC_RUN, "/v1/privacy/retention-gc/run");
+    assert_eq!(
+        ROUTE_PRIVACY_RETENTION_GC_RUN,
+        "/v1/privacy/retention-gc/run"
+    );
     assert_eq!(
         route_privacy_dsar_cancel("dsar-9").unwrap(),
         "/v1/privacy/dsar/dsar-9/cancel"
@@ -448,7 +451,8 @@ fn r16_async_dsar_partial_erasure_and_admin_endpoints_work_end_to_end() {
     assert_eq!(partial.failed_stores, vec!["blob_storage"]);
 
     // Loopback HTTP roundtrip for new R16 endpoints
-    let (base_url, handle) = spawn_test_server(5, |method, path, _headers, _body| match (method, path) {
+    let (base_url, handle) = spawn_test_server(5, |method, path, _headers, _body| {
+        match (method, path) {
         ("POST", "/v1/privacy/dsar/dsar-9/cancel") => (
             200,
             vec![],
@@ -475,10 +479,12 @@ fn r16_async_dsar_partial_erasure_and_admin_endpoints_work_end_to_end() {
             br#"{"jobId":"gc-1","status":"completed","deletedCounts":{"messages":10},"totalDeletedRows":10,"deferred":false,"skippedLegalHold":false}"#.to_vec(),
         ),
         _ => (404, vec![], br#"{"error":"not_found"}"#.to_vec()),
+    }
     });
 
     let origin = ProductOrigin::parse_allowing_loopback_http(&base_url).expect("loopback origin");
-    let cfg = ProductClientConfig::new(origin, AuthCredentials::bearer("tok-test").expect("bearer"));
+    let cfg =
+        ProductClientConfig::new(origin, AuthCredentials::bearer("tok-test").expect("bearer"));
     let client = ProductClient::new(cfg).expect("client");
 
     let cancelled: DsarCancelResponse = client
@@ -486,7 +492,9 @@ fn r16_async_dsar_partial_erasure_and_admin_endpoints_work_end_to_end() {
         .expect("cancel dsar");
     assert_eq!(cancelled.status, PrivacyJobStatus::Cancelled);
 
-    let dl: DsarDownloadResponse = client.download_dsar_export("dsar-9").expect("download dsar");
+    let dl: DsarDownloadResponse = client
+        .download_dsar_export("dsar-9")
+        .expect("download dsar");
     assert_eq!(dl.bundle_sha256.as_deref(), Some("abc123"));
     assert_eq!(dl.bytes_size, Some(2048));
 

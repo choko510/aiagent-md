@@ -373,12 +373,15 @@ def build_privacy_router(
         s: S,
         active_only: bool = Query(default=False, alias="activeOnly"),
     ) -> dict[str, Any]:
-        _require_privacy_auth(get_db(), s)
+        is_admin = _require_privacy_auth(get_db(), s)
         svc = _service()
         try:
             holds = svc.list_legal_holds(str(s.tenant_id), active_only=active_only)
         except PrivacyError as exc:
             raise _http_error(exc) from exc
+        if not is_admin:
+            caller_uid = str(s.user_id)
+            holds = [h for h in holds if h.get("subjectType") == "user" and str(h.get("subjectId")) == caller_uid]
         return {"legalHolds": holds}
 
     @router.post("/legal-holds", status_code=201)

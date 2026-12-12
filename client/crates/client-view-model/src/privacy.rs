@@ -19,8 +19,7 @@ pub const MAX_RETENTION_DAYS: u32 = 3650;
 /// confirming permanent erasure.
 pub const ERASURE_CONFIRMATION_PHRASE: &str = "ERASE";
 /// Explanation displayed to non-admin `member` users when admin privacy controls are gated.
-pub const PRIVACY_ADMIN_GATE_MESSAGE: &str =
-    "Admin or compliance role required to modify retention policies, manage legal holds, or trigger retention GC.";
+pub const PRIVACY_ADMIN_GATE_MESSAGE: &str = "Admin or compliance role required to modify retention policies, manage legal holds, or trigger retention GC.";
 
 /// Visual badge tone for privacy job & legal hold indicators across platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,9 +239,10 @@ impl fmt::Debug for ErasureWorkflowState {
                 .field("acknowledged_irreversible", acknowledged_irreversible)
                 .field("confirmation_text", confirmation_text)
                 .finish(),
-            Self::Confirming { job_id } => {
-                f.debug_struct("Confirming").field("job_id", job_id).finish()
-            }
+            Self::Confirming { job_id } => f
+                .debug_struct("Confirming")
+                .field("job_id", job_id)
+                .finish(),
             Self::PartialFailure {
                 job_id,
                 completed_summary,
@@ -1073,9 +1073,7 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
             progress_pct,
             cancelable,
         } => {
-            let pct = progress_pct
-                .map(|p| format!(" ({p}%)"))
-                .unwrap_or_default();
+            let pct = progress_pct.map(|p| format!(" ({p}%)")).unwrap_or_default();
             out.push_str(&format!(
                 "<p data-dsar-status=\"{}\">Job {}: {}{pct}</p>",
                 escape_html(status),
@@ -1134,7 +1132,9 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
     out.push_str("</div>");
 
     // 2. Two-Step Erasure
-    out.push_str("<div class=\"v8-card\" data-privacy-panel=\"erasure\"><h4>Two-Step Data Erasure</h4>");
+    out.push_str(
+        "<div class=\"v8-card\" data-privacy-panel=\"erasure\"><h4>Two-Step Data Erasure</h4>",
+    );
     if vm.can_request_erasure_preview {
         out.push_str(
             "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-preview\">Preview Erasure</button>",
@@ -1142,7 +1142,9 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
     }
     match &vm.erasure {
         ErasureWorkflowState::Idle => {
-            out.push_str("<p class=\"v8-muted\">Run a non-destructive preview before erasing data.</p>");
+            out.push_str(
+                "<p class=\"v8-muted\">Run a non-destructive preview before erasing data.</p>",
+            );
         }
         ErasureWorkflowState::PreviewLoading {
             subject_type,
@@ -1242,7 +1244,9 @@ pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> Str
     out.push_str("</div>");
 
     // 3. Retention Policies
-    out.push_str("<div class=\"v8-card\" data-privacy-panel=\"retention\"><h4>Retention Policies</h4>");
+    out.push_str(
+        "<div class=\"v8-card\" data-privacy-panel=\"retention\"><h4>Retention Policies</h4>",
+    );
     if let Some(reason) = &vm.admin_gate_reason {
         out.push_str(&format!(
             "<p class=\"v8-muted\" data-privacy-admin-gate=\"true\">{}</p>",

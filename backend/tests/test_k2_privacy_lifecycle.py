@@ -19,6 +19,8 @@ from aiagent_api.privacy_routes import build_privacy_router
 from aiagent_core import admin, metrics
 from aiagent_core.db import Database
 from aiagent_core.privacy import (
+    DSAR_EXPORT_STORE_KEYS,
+    ERASABLE_STORE_IDS,
     PRIVACY_DATA_INVENTORY,
     PrivacyConflictError,
     PrivacyError,
@@ -1044,7 +1046,7 @@ def test_r16_02_durable_erasure_fault_injection_resume_and_tombstones(
     assert resumed["status"] == "completed"
     assert not blob_1.exists()
     assert len(resumed["receiptSha256"]) == 64
-    assert resumed["tombstoneCount"] == 7
+    assert resumed["tombstoneCount"] == len(ERASABLE_STORE_IDS)
 
     # Duplicate resume is strictly idempotent (same receiptSha256, no duplicate tombstones)
     resumed_again = svc.resume_erasure_job(
@@ -1464,3 +1466,382 @@ def test_r16_05_concurrent_erasure_retention_and_legal_hold_conflict(
     assert outcomes["hold"]["active"] is True
     assert outcomes["erasure"]["status"] in ("completed", "blocked_legal_hold")
     assert outcomes["gc"]["status"] in ("completed", "blocked_legal_hold")
+
+
+# ---------------------------------------------------------------------------
+# 11. R16-REV-003 — 100% Programmatic Parity Between Inventory, DSAR & Erasure
+# ---------------------------------------------------------------------------
+
+
+def test_r16_rev_003_inventory_dsar_and_erasure_programmatic_parity(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves 100% programmatic parity: every exportable=True store is queried in DSAR and every erasable=True store executes in confirm_erasure()."""
+    ta = admin.provision_tenant(pg.owner)
+    tid = ta["tenantId"]
+    uid = ta["userId"]
+    wid = ta["workspaceId"]
+    now = datetime.now(UTC)
+
+    # 1. Static + registry parity against PRIVACY_DATA_INVENTORY
+    declared_exportable = {e.store_id for e in PRIVACY_DATA_INVENTORY if e.exportable}
+    declared_erasable = {e.store_id for e in PRIVACY_DATA_INVENTORY if e.erasable}
+    assert set(DSAR_EXPORT_STORE_KEYS.keys()) == declared_exportable
+    assert ERASABLE_STORE_IDS == declared_erasable
+
+    # Verify memory_records is honestly declared as anonymize (matching UPDATE revocation)
+    inv_by_id = {e.store_id: e for e in PRIVACY_DATA_INVENTORY}
+    assert inv_by_id["pg_memory_records"].erasure_mode == "anonymize"
+    assert inv_by_id["pg_memory_semantic_vectors"].erasable is True
+    assert inv_by_id["pg_memory_semantic_vectors"].erasure_mode == "delete"
+
+    # 2. Seed live rows across all 8 newly-wired DSAR stores + memory_semantic_vectors
+    task_id = _seed_task_with_goal(
+        dbs["api"],
+        tenant_id=tid,
+        user_id=uid,
+        workspace_id=wid,
+        goal_text="Parity verification goal",
+    )
+    run_id = uuid7()
+    ctx_art_id = uuid7()
+    mem_id = uuid7()
+    digest64 = "a" * 64
+    with dbs["owner"].conn() as oconn:
+        oconn.execute(
+            """
+            INSERT INTO agent.runs (tenant_id, id, task_id, attempt_no, input_goal_revision, status_code)
+            VALUES (%s, %s, %s, 1, 1, 'SUCCEEDED')
+            """,
+            (tid, run_id, task_id),
+        )
+        # persistent_goals
+        oconn.execute(
+            """
+            INSERT INTO agent.persistent_goals (tenant_id, id, owner_user_id, workspace_id, objective, budget_micro_usd)
+            VALUES (%s, %s, %s, %s, 'Track compliance metrics', 100000)
+            """,
+            (tid, uuid7(), uid, wid),
+        )
+        # intel_assessments
+        oconn.execute(
+            """
+            INSERT INTO agent.intel_assessments (
+                tenant_id, id, owner_user_id, workspace_id, kind, entity_id,
+                mapping_revision, input_digest, status, payload_json
+            )
+            VALUES (%s, %s, %s, %s, 'analysis', 'ent-1', 1, %s, 'fresh', '{"score": 0.9}'::jsonb)
+            """,
+            (tid, uuid7(), uid, wid, digest64),
+        )
+        # event_subscriptions (with encrypted secret bytes that must NEVER appear in DSAR)
+        oconn.execute(
+            """
+            INSERT INTO agent.event_subscriptions (
+                tenant_id, id, owner_user_id, workspace_id, subscription_ref,
+                provider, transport, provider_stable_identity, goal_template,
+                secret_nonce, secret_ciphertext, secret_key_id, secret_sha256
+            )
+            VALUES (%s, %s, %s, %s, 'sub-ref-parity-0001', 'github', 'signed_webhook', 'gh-123', 'Run check',
+                    %s, %s, 'k1', %s)
+            """,
+            (tid, uuid7(), uid, wid, b"nonce1234567", b"SUPER_SECRET_SUB_CIPHERTEXT", digest64),
+        )
+        # automation_watches
+        oconn.execute(
+            """
+            INSERT INTO agent.automation_watches (
+                tenant_id, watch_id, owner_user_id, workspace_id, revision,
+                max_occurrences, timezone_id, start_utc
+            )
+            VALUES (%s, 'watch-parity-1', %s, %s, 1, 10, 'UTC', %s)
+            """,
+            (tid, uid, wid, now),
+        )
+        # connector_connections & connector_credential_refs (with sealed secrets excluded from DSAR)
+        oconn.execute(
+            """
+            INSERT INTO agent.connector_connections (
+                tenant_id, id, owner_user_id, workspace_id, provider_id, credential_type, bound_origin
+            )
+            VALUES (%s, %s, %s, %s, 'github', 'oauth2', 'https://api.github.com')
+            """,
+            (tid, uuid7(), uid, wid),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.connector_credential_refs (
+                tenant_id, credential_ref, owner_user_id, workspace_id, provider_id,
+                credential_type, bound_origin, granted_scopes, key_version,
+                sealed_nonce, sealed_ciphertext
+            )
+            VALUES (%s, 'cred-ref-1', %s, %s, 'github', 'oauth2', 'https://api.github.com',
+                    ARRAY['repo:status'], 'v1', %s, %s)
+            """,
+            (tid, uid, wid, b"crednonce123", b"SUPER_SECRET_CONNECTOR_TOKEN"),
+        )
+        # browser_sessions (with storage_state_ciphertext excluded from DSAR) & learned_browser_actions
+        oconn.execute(
+            """
+            INSERT INTO agent.browser_sessions (
+                tenant_id, id, owner_user_id, task_id, run_id, goal_revision, lease_epoch,
+                current_url, storage_state_nonce, storage_state_ciphertext, storage_state_key_id
+            )
+            VALUES (%s, %s, %s, %s, %s, 1, 1, 'https://example.test/app', %s, %s, 'bk1')
+            """,
+            (tid, uuid7(), uid, task_id, run_id, b"bnonce123456", b"SUPER_SECRET_BROWSER_COOKIES"),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.learned_browser_actions (
+                tenant_id, id, owner_user_id, workspace_id, origin, action_name, dom_fingerprint
+            )
+            VALUES (%s, %s, %s, %s, 'https://example.test', 'click_save', 'fp-123')
+            """,
+            (tid, uuid7(), uid, wid),
+        )
+        # device_identities
+        oconn.execute(
+            """
+            INSERT INTO agent.device_identities (
+                tenant_id, id, owner_user_id, workspace_id, device_id, display_name, origin,
+                public_key, binding_digest
+            )
+            VALUES (%s, %s, %s, %s, %s, 'Workstation Linux', 'desktop://local', %s, %s)
+            """,
+            (tid, uuid7(), uid, wid, uuid7(), b"SUPER_SECRET_PUBKEY_BYTES_012345", b"\xab" * 32),
+        )
+        # notification_bindings & notification_digest_queue
+        oconn.execute(
+            """
+            INSERT INTO agent.notification_bindings (
+                tenant_id, id, owner_user_id, workspace_id, channel, label,
+                destination_scheme, destination_host, destination_port, redacted_target,
+                secret_nonce, secret_ciphertext, secret_key_id, secret_sha256
+            )
+            VALUES (%s, %s, %s, %s, 'webhook', 'Ops Hook', 'https', 'hooks.example.test', 443,
+                    'https://hooks.example.test/***', %s, %s, 'nk1', %s)
+            """,
+            (tid, uuid7(), uid, wid, b"nnonce123456", b"SUPER_SECRET_WEBHOOK_TOKEN", digest64),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.notification_digest_queue (
+                tenant_id, id, owner_user_id, destination_id, dedup_key, intent, title, body, action
+            )
+            VALUES (%s, %s, %s, 'dest-1', 'dedup-1', 'digest_update', 'Daily Digest', 'All clear', 'defer_digest')
+            """,
+            (tid, uuid7(), uid),
+        )
+        # memory_records + memory_scope_epochs + memory_semantic_vectors
+        oconn.execute(
+            """
+            INSERT INTO agent.context_artifacts (
+                tenant_id, id, task_id, run_id, owner_user_id, kind,
+                content_sha256, byte_length, nonce, ciphertext, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, 'raw', %s, 12, %s, %s, %s)
+            """,
+            (
+                tid,
+                ctx_art_id,
+                task_id,
+                run_id,
+                uid,
+                digest64,
+                b"123456789012",
+                b"encryptedmem",
+                now + timedelta(days=7),
+            ),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_scope_epochs (tenant_id, owner_user_id, task_id, source_epoch)
+            VALUES (%s, %s, %s, 1)
+            ON CONFLICT DO NOTHING
+            """,
+            (tid, uid, task_id),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_records (
+                tenant_id, owner_user_id, task_id, id, source_artifact_id, projection_artifact_id,
+                recipient, consent_basis, observed_at, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 'user', 'user_explicit', %s, %s)
+            """,
+            (tid, uid, task_id, mem_id, ctx_art_id, ctx_art_id, now, now + timedelta(days=7)),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_semantic_vectors (
+                tenant_id, owner_user_id, task_id, memory_id, revision, source_epoch,
+                restore_incarnation, embedding_model_version, content_digest, vector_dims, embedding_json
+            )
+            VALUES (%s, %s, %s, %s, 1, 1, 1, 'embed-v1', %s, 3, '[0.1, 0.2, 0.3]'::jsonb)
+            """,
+            (tid, uid, task_id, mem_id, digest64),
+        )
+
+    # 3. Execute erasure under owner role (which holds DELETE on all tables including memory_semantic_vectors) -> verifies ALL 8 erasable=True stores!
+    owner_svc = PrivacyService(dbs["owner"])
+    prev_owner = owner_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    assert prev_owner["preview"]["matchingCounts"]["memory_semantic_vectors"] == 1
+    conf_owner = owner_svc.confirm_erasure(
+        tid, prev_owner["jobId"], prev_owner["confirmToken"], uid, workspace_id=wid, blob_root=tmp_path
+    )
+    assert conf_owner["status"] == "completed"
+    executed_erasure_stores = {s["storeId"] for s in conf_owner["steps"]}
+    assert executed_erasure_stores == declared_erasable
+    step_by_id = {s["storeId"]: s for s in conf_owner["steps"]}
+    assert step_by_id["pg_memory_semantic_vectors"]["status"] == "completed"
+    assert step_by_id["pg_memory_semantic_vectors"]["deletedCount"] >= 1
+    assert step_by_id["pg_memory_semantic_vectors"]["verifiedCount"] == 0
+
+    with dbs["owner"].conn() as oconn:
+        rem_vec = oconn.execute(
+            "SELECT count(*) AS cnt FROM agent.memory_semantic_vectors WHERE tenant_id = %s AND owner_user_id = %s",
+            (tid, uid),
+        ).fetchone()
+    assert rem_vec is not None and int(rem_vec["cnt"]) == 0
+
+    # 3b. Also verify erasure under aiagent_api role executes all 8 erasable=True stores cleanly
+    api_svc = PrivacyService(dbs["api"])
+    prev_api = api_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    conf_api = api_svc.confirm_erasure(
+        tid, prev_api["jobId"], prev_api["confirmToken"], uid, workspace_id=wid, blob_root=tmp_path
+    )
+    assert conf_api["status"] == "completed"
+    assert {s["storeId"] for s in conf_api["steps"]} == declared_erasable
+
+    # 4. Execute DSAR export under api role -> verifies ALL 21 exportable=True stores + all 8 new stores yield real rows & zero secrets!
+    dsar = api_svc.create_dsar_export(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    assert dsar["status"] == "completed"
+    counts = dsar["receipt"]["recordCounts"]
+    for store_id, store_key in DSAR_EXPORT_STORE_KEYS.items():
+        assert store_key in counts, f"Exportable store {store_id} ({store_key}) missing from DSAR recordCounts"
+
+    for newly_wired_key in (
+        "persistent_goals",
+        "intel_evidence",
+        "event_subscriptions_and_watches",
+        "privacy_erasure_tombstones",
+        "connector_credentials",
+        "browser_sessions",
+        "devices",
+        "notifications_and_outbox",
+    ):
+        assert counts[newly_wired_key] >= 1, (
+            f"Expected >= 1 exported record for {newly_wired_key}, got {counts[newly_wired_key]}"
+        )
+
+    bundle_str = json.dumps(dsar["bundle"])
+    for secret_marker in (
+        "SUPER_SECRET_SUB_CIPHERTEXT",
+        "SUPER_SECRET_CONNECTOR_TOKEN",
+        "SUPER_SECRET_BROWSER_COOKIES",
+        "SUPER_SECRET_PUBKEY_BYTES",
+        "SUPER_SECRET_WEBHOOK_TOKEN",
+        "sealed_ciphertext",
+        "sealed_nonce",
+        "storage_state_ciphertext",
+        "secret_ciphertext",
+    ):
+        assert secret_marker not in bundle_str
+
+
+# ---------------------------------------------------------------------------
+# 12. R16-REV-005 — GET /v1/privacy/legal-holds Non-Admin Filtering
+# ---------------------------------------------------------------------------
+
+
+def test_r16_rev_005_legal_holds_list_filters_non_admin_callers(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves a non-admin member cannot see other users', workspace, or tenant legal holds via GET /v1/privacy/legal-holds."""
+    t = admin.provision_tenant(pg.owner)
+    u2 = admin.add_user(pg.owner, t["tenantId"])
+    u3 = admin.add_user(pg.owner, t["tenantId"])
+    _set_user_role(pg.owner, t["tenantId"], t["userId"], "admin")
+
+    app = _make_privacy_test_app(dbs["api"], blob_root=tmp_path)
+    client = TestClient(app)
+    h_admin = {"Authorization": f"Bearer {t['token']}"}
+    h_u2 = {"Authorization": f"Bearer {u2['token']}"}
+    h_u3 = {"Authorization": f"Bearer {u3['token']}"}
+
+    # Admin places 4 holds: u2, u3, workspace, and tenant
+    r_h2 = client.post(
+        "/v1/privacy/legal-holds",
+        headers=h_admin,
+        json={
+            "subjectType": "user",
+            "subjectId": u2["userId"],
+            "reason": "U2_PRIVATE_HOLD_REASON",
+            "metadata": {"case": "CASE-U2"},
+        },
+    )
+    assert r_h2.status_code == 201
+    h2_id = r_h2.json()["legalHold"]["id"]
+
+    r_h3 = client.post(
+        "/v1/privacy/legal-holds",
+        headers=h_admin,
+        json={
+            "subjectType": "user",
+            "subjectId": u3["userId"],
+            "reason": "U3_CONFIDENTIAL_HOLD_REASON",
+            "metadata": {"case": "CASE-U3"},
+        },
+    )
+    assert r_h3.status_code == 201
+    h3_id = r_h3.json()["legalHold"]["id"]
+
+    r_hws = client.post(
+        "/v1/privacy/legal-holds",
+        headers=h_admin,
+        json={
+            "subjectType": "workspace",
+            "subjectId": u3["workspaceId"],
+            "reason": "WORKSPACE_CONFIDENTIAL_HOLD",
+        },
+    )
+    assert r_hws.status_code == 201
+
+    r_ht = client.post(
+        "/v1/privacy/legal-holds",
+        headers=h_admin,
+        json={
+            "subjectType": "tenant",
+            "subjectId": t["tenantId"],
+            "reason": "TENANT_CONFIDENTIAL_HOLD",
+        },
+    )
+    assert r_ht.status_code == 201
+
+    # Non-admin u2 sees ONLY u2's own user hold — NEVER u3's, workspace, or tenant holds!
+    resp_u2 = client.get("/v1/privacy/legal-holds", headers=h_u2)
+    assert resp_u2.status_code == 200
+    holds_u2 = resp_u2.json()["legalHolds"]
+    assert [h["id"] for h in holds_u2] == [h2_id]
+    u2_body_str = json.dumps(holds_u2)
+    assert "U3_CONFIDENTIAL_HOLD_REASON" not in u2_body_str
+    assert "CASE-U3" not in u2_body_str
+    assert "WORKSPACE_CONFIDENTIAL_HOLD" not in u2_body_str
+    assert "TENANT_CONFIDENTIAL_HOLD" not in u2_body_str
+
+    # Non-admin u3 sees ONLY u3's own user hold — NEVER u2's!
+    resp_u3 = client.get("/v1/privacy/legal-holds", headers=h_u3)
+    assert resp_u3.status_code == 200
+    holds_u3 = resp_u3.json()["legalHolds"]
+    assert [h["id"] for h in holds_u3] == [h3_id]
+    assert "U2_PRIVATE_HOLD_REASON" not in json.dumps(holds_u3)
+
+    # Admin continues seeing ALL 4 tenant legal holds!
+    resp_admin = client.get("/v1/privacy/legal-holds", headers=h_admin)
+    assert resp_admin.status_code == 200
+    assert len(resp_admin.json()["legalHolds"]) == 4

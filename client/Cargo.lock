@@ -862,6 +862,7 @@ dependencies = [
  "client-theme",
  "client-transport",
  "client-ui-model",
+ "client-view-model",
  "eframe",
  "egui",
  "serde",
