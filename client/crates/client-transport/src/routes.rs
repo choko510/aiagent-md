@@ -569,6 +569,35 @@ pub fn route_device_control(device_id: &str, action: &str) -> Result<String, &'s
     ))
 }
 
+// --- CAMP-K Phase K2 Privacy Lifecycle Routes (`/v1/privacy/*`) ---
+pub const ROUTE_PRIVACY_INVENTORY: &str = "/v1/privacy/inventory";
+pub const ROUTE_PRIVACY_JOBS: &str = "/v1/privacy/jobs";
+pub const ROUTE_PRIVACY_DSAR_EXPORT: &str = "/v1/privacy/dsar/export";
+pub const ROUTE_PRIVACY_ERASURE_PREVIEW: &str = "/v1/privacy/erasure/preview";
+pub const ROUTE_PRIVACY_LEGAL_HOLDS: &str = "/v1/privacy/legal-holds";
+pub const ROUTE_PRIVACY_RETENTION_POLICIES: &str = "/v1/privacy/retention-policies";
+
+pub fn route_privacy_job(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_PRIVACY_JOBS}/{}",
+        validate_segment(job_id)?
+    ))
+}
+
+pub fn route_privacy_erasure_confirm(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "/v1/privacy/erasure/{}/confirm",
+        validate_segment(job_id)?
+    ))
+}
+
+pub fn route_privacy_legal_hold_release(hold_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "{ROUTE_PRIVACY_LEGAL_HOLDS}/{}/release",
+        validate_segment(hold_id)?
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

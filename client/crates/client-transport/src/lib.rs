@@ -10,6 +10,7 @@ pub mod http;
 pub mod observe_ws;
 #[cfg(all(not(target_arch = "wasm32"), feature = "native-http"))]
 pub mod product_http;
+pub mod privacy;
 pub mod profiles;
 pub mod remote_devices;
 pub mod routes;
@@ -119,4 +120,18 @@ pub use routes::{
 pub use profiles::{
     ConnectivityDiagnostics, MAX_PAIRING_QR_BYTES, PairingQrPayload, ServerConnectionState,
     ServerDiscoveryDocument, ServerProfile, parse_pairing_qr_payload, validate_discovery_origin,
+};
+
+pub use privacy::{
+    CreateLegalHoldRequest, DsarExportRequest, DsarExportResponse, ErasureConfirmRequest,
+    ErasureConfirmResponse, ErasurePreviewRequest, ErasurePreviewResponse, LegalHoldSummary,
+    LegalHoldsListResponse, PRIVACY_MAX_RETENTION_DAYS, PRIVACY_MIN_RETENTION_DAYS,
+    PrivacyDataCategory, PrivacyInventoryCategory, PrivacyInventoryResponse, PrivacyJobKind,
+    PrivacyJobStatus, PrivacyJobSummary, PrivacyJobsListResponse, PrivacySubjectType,
+    RetentionPoliciesListResponse, RetentionPolicySummary, UpdateRetentionPolicyRequest,
+};
+pub use routes::{
+    ROUTE_PRIVACY_DSAR_EXPORT, ROUTE_PRIVACY_ERASURE_PREVIEW, ROUTE_PRIVACY_INVENTORY,
+    ROUTE_PRIVACY_JOBS, ROUTE_PRIVACY_LEGAL_HOLDS, ROUTE_PRIVACY_RETENTION_POLICIES,
+    route_privacy_erasure_confirm, route_privacy_job, route_privacy_legal_hold_release,
 };
