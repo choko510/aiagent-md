@@ -51,7 +51,7 @@ def mmi_availability_decision(
     require_worker_rpc_secret: bool = True,
 ) -> tuple[bool, str]:
     """Single fail-closed availability policy shared across API, Gateways, and Runtime (MMI-J03)."""
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if eff_profile == "production":
         if not asr_worker_production_ready(require_rpc_secret=require_worker_rpc_secret):
             return False, "MMI_PRODUCTION_DISABLED"

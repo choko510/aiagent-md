@@ -489,7 +489,7 @@ class MultimodalService:
                     raise MmiError("PARSE_TIMEOUT", "request deadline elapsed before commit", retryable=True)
                 outcome_with_prov = dict(result.outcome)
                 outcome_with_prov["provenance"] = {
-                    "profile": os.environ.get("AIAGENT_PROFILE", "development").strip().lower(),
+                    "profile": os.environ.get("AIAGENT_PROFILE", "production").strip().lower(),
                     "isolation": self.isolation_note or "unknown",
                     "sourceSha256": artifact.content_sha256,
                     "verifierVersion": "1.1.0",

@@ -26,6 +26,9 @@ class Lifecycle:
         health_host: str = "127.0.0.1",
         governor: ResourceGovernor | None = None,
     ) -> None:
+        from .fault_injection import validate_fault_injection_config
+
+        validate_fault_injection_config()
         self.name = name
         self.stopping = asyncio.Event()
         self.health_port, self.health_host = health_port, health_host

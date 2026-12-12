@@ -623,6 +623,13 @@ def test_art_t03_resource_governor_backpressure_csp_and_production_hard_off(
     # ResourceGovernor in EMERGENCY_STOP blocks artifact generation and web extraction with 503 + Retry-After
     import dataclasses
 
+    low_snap = ResourceSnapshot(
+        captured_at_epoch=1796515100.0,
+        host_mem_total_bytes=2 * 1024**3,
+        host_mem_available_bytes=1536 * 1024**2,
+        cgroup=CgroupSnapshot(available=False, version="none"),
+        process=ProcessResourceSnapshot(pid=1, rss_bytes=128 * 1024**2),
+    )
     high_snap = ResourceSnapshot(
         captured_at_epoch=1796515200.0,
         host_mem_total_bytes=2 * 1024**3,
@@ -630,8 +637,9 @@ def test_art_t03_resource_governor_backpressure_csp_and_production_hard_off(
         cgroup=CgroupSnapshot(available=False, version="none"),
         process=ProcessResourceSnapshot(pid=1, rss_bytes=512 * 1024**2),
     )
+    snap_box = {"snap": low_snap}
     tight_profile = dataclasses.replace(RESOURCE_PROFILES["development-core-2g"], sustained_samples=1)
-    gov = ResourceGovernor(profile=tight_profile, snapshot_provider=lambda: high_snap)
+    gov = ResourceGovernor(profile=tight_profile, snapshot_provider=lambda: snap_box["snap"])
 
     class _Scope:
         tenant_id = uuid7()
@@ -683,6 +691,7 @@ def test_art_t03_resource_governor_backpressure_csp_and_production_hard_off(
     assert prev_res.headers.get("x-content-type-options") == "nosniff"
 
     # Trigger EMERGENCY_STOP -> backpressure rejects new generation and extraction
+    snap_box["snap"] = high_snap
     gov.evaluate(high_snap)
     blocked = client.post(
         "/v1/artifacts/generated",

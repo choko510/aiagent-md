@@ -560,6 +560,9 @@ def create_app(
     ui_task_dispatcher: Any = None,
     model_studio_invoker: Any = None,
 ) -> FastAPI:
+    from aiagent_core.fault_injection import validate_fault_injection_config
+
+    validate_fault_injection_config()
     state: dict[str, Database] = {}
     supervisor_box: dict[str, Any] = {"event": None}
     governor = resource_governor or ResourceGovernor()
@@ -726,6 +729,9 @@ def create_app(
 
     if config.profile() == "production":
         app.middleware("http")(production_gate)
+    from aiagent_core.telemetry import install_observability
+
+    install_observability(app, service_name="aiagent-api", mount_metrics=True)
     # Registered last so ConnectivityASGIMiddleware runs outermost (Starlette LIFO ordering)
     app.add_middleware(ConnectivityASGIMiddleware)
     app.include_router(build_connectivity_router())

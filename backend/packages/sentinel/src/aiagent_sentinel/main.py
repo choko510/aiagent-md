@@ -12,6 +12,8 @@ import os
 from typing import Any
 
 from aiagent_core import config
+from aiagent_core import metrics as core_metrics
+from aiagent_core import telemetry as core_telemetry
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.logging import setup
@@ -178,19 +180,60 @@ def build_server(keys: dict[str, bytes], endpoint: str, s: Sentinel) -> RpcServe
             raise RpcError("BAD_REQUEST") from None
         return {"permit": await asyncio.to_thread(s.authorize_marketplace_read, *args)}
 
-    srv.register("sentinel.authorize", authorize, {"tool_gateway"})
-    srv.register("sentinel.authorize_reconcile", authorize_reconcile, {"tool_gateway"})
-    srv.register("sentinel.authorize_dev_pr_read", authorize_dev_pr_read, {"tool_gateway"})
-    srv.register("sentinel.authorize_mcp_control", authorize_mcp_control, {"api", "tool_gateway"})
-    srv.register("sentinel.authorize_connector_control", authorize_connector_control, {"api", "tool_gateway"})
-    srv.register("sentinel.authorize_human_takeover", authorize_human_takeover, {"api"})
-    srv.register("sentinel.authorize_notification", authorize_notification, {"api"})
-    srv.register("sentinel.authorize_marketplace_read", authorize_marketplace_read, {"api", "tool_gateway"})
+    def _traced(
+        op: str,
+        fn: Any,
+    ) -> Any:
+        async def _wrapped(caller: str, body: dict[str, Any]) -> dict[str, Any]:
+            with core_telemetry.with_restored_trace_context(
+                body,
+                f"sentinel.rpc.{op}",
+                kind="SERVER",
+                tracer_name="aiagent.sentinel",
+                attributes={"sentinel.rpc.op": op, "sentinel.rpc.caller": caller},
+            ):
+                try:
+                    res: dict[str, Any] = await fn(caller, body)
+                except BaseException:
+                    core_metrics.record_gateway_call("sentinel_authority", "error")
+                    raise
+                core_metrics.record_gateway_call("sentinel_authority", "ok")
+                return res
+
+        return _wrapped
+
+    srv.register("sentinel.authorize", _traced("authorize", authorize), {"tool_gateway"})
+    srv.register("sentinel.authorize_reconcile", _traced("authorize_reconcile", authorize_reconcile), {"tool_gateway"})
+    srv.register(
+        "sentinel.authorize_dev_pr_read", _traced("authorize_dev_pr_read", authorize_dev_pr_read), {"tool_gateway"}
+    )
+    srv.register(
+        "sentinel.authorize_mcp_control",
+        _traced("authorize_mcp_control", authorize_mcp_control),
+        {"api", "tool_gateway"},
+    )
+    srv.register(
+        "sentinel.authorize_connector_control",
+        _traced("authorize_connector_control", authorize_connector_control),
+        {"api", "tool_gateway"},
+    )
+    srv.register(
+        "sentinel.authorize_human_takeover",
+        _traced("authorize_human_takeover", authorize_human_takeover),
+        {"api"},
+    )
+    srv.register("sentinel.authorize_notification", _traced("authorize_notification", authorize_notification), {"api"})
+    srv.register(
+        "sentinel.authorize_marketplace_read",
+        _traced("authorize_marketplace_read", authorize_marketplace_read),
+        {"api", "tool_gateway"},
+    )
     return srv
 
 
 async def serve() -> None:
     setup("sentinel")
+    core_telemetry.configure_telemetry(service_name="aiagent-sentinel")
     config.require_isolation("sentinel")
     cfg = load_config()
     config.require_production_safety("sentinel", {"egress destinations configured": bool(cfg.destinations)})

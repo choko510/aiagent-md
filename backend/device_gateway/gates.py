@@ -415,7 +415,7 @@ def evaluate_device_production_gates(
 ) -> DeviceProductionGateStatus:
     """Evaluate all R6/R10/R11 production activation gates fail-closed with per-service secret scoping."""
     e = env if env is not None else os.environ
-    eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else e.get("AIAGENT_PROFILE", "production")).strip().lower()
 
     device_enabled = is_truthy(e.get("AIAGENT_DEVICE_ENABLED", "0"))
     real_drivers_enabled = is_truthy(e.get("AIAGENT_DEVICE_REAL_DRIVERS_ENABLED", "0"))

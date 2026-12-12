@@ -812,7 +812,7 @@ class DeployPaths:
 
 
 def resolve_profile(explicit: str | None = None) -> str:
-    raw = (explicit if explicit is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    raw = (explicit if explicit is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if raw not in ("development", "production", "test"):
         raise OpsError(f"unknown deployment profile {raw!r}; expected 'development' or 'production'")
     return raw
@@ -3550,6 +3550,8 @@ def _decode_cell(value: Any, data_type: str = "") -> Any:
             return json.dumps(inner, ensure_ascii=False)
     if isinstance(value, list) and data_type == "ARRAY":
         return value
+    if data_type in ("json", "jsonb") and value is not None:
+        return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return value
@@ -3650,6 +3652,412 @@ def _logical_restore_db(target_dsn: str, dump_file: Path) -> None:
             c.execute("SELECT setval(%s, %s, %s)", (f"{ss}.{sn}", last_val, is_called))
 
 
+_BACKUP_STREAM_CHUNK_BYTES = 65536
+_BACKUP_CIPHER_NAME = "AES-256-GCM"
+
+
+def _safe_bundle_subpath(root: Path, rel_path: str, *, field_name: str) -> Path:
+    """Resolve a relative path strictly inside `root`, rejecting traversal or absolute paths."""
+    raw = (rel_path or "").strip()
+    if not raw or "\x00" in raw:
+        raise OpsError(f"restore refused: invalid {field_name} (empty or contains null byte)")
+    rel = Path(raw)
+    if rel.is_absolute() or ".." in rel.parts:
+        raise OpsError(f"restore refused: unsafe {field_name} {rel_path!r} (path traversal forbidden)")
+    root_resolved = root.resolve()
+    candidate = (root_resolved / rel).resolve()
+    if not candidate.is_relative_to(root_resolved):
+        raise OpsError(f"restore refused: {field_name} {rel_path!r} escapes target directory")
+    return candidate
+
+
+def _stream_copy_file(src_path: Path, dst_path: Path) -> int:
+    """Copy a file in bounded 64 KiB chunks without loading it into memory."""
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    try:
+        with src_path.open("rb") as src_fh, dst_path.open("wb") as dst_fh:
+            while True:
+                chunk = src_fh.read(_BACKUP_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                dst_fh.write(chunk)
+                total += len(chunk)
+            dst_fh.flush()
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
+    return total
+
+
+def _load_backup_keyring(
+    *,
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
+    require_active: bool = True,
+) -> tuple[str | None, dict[str, bytes]]:
+    """Resolve backup AEAD/HMAC keyring from explicit args or env.
+
+    Supports `AIAGENT_BACKUP_KEYS` (JSON keyring), `AIAGENT_BACKUP_ENCRYPTION_KEY` / `_FILE`,
+    and `AIAGENT_BACKUP_KEY` / `_FILE`. Fails closed with `OpsError` on malformed keys.
+    """
+    if keyring is not None:
+        for k, v in keyring.items():
+            if not isinstance(v, (bytes, bytearray)) or len(v) != 32:
+                raise OpsError(f"backup key {k!r} must be exactly 32 bytes (AES-256)")
+        if require_active and active_key_id not in keyring:
+            raise OpsError(f"active backup key id {active_key_id!r} not in keyring")
+        return (active_key_id if active_key_id in keyring else next(iter(keyring), None)), {
+            str(k): bytes(v) for k, v in keyring.items()
+        }
+    if encryption_key is not None:
+        if not isinstance(encryption_key, (bytes, bytearray)) or len(encryption_key) != 32:
+            raise OpsError("backup encryption_key must be exactly 32 bytes (AES-256)")
+        return active_key_id, {active_key_id: bytes(encryption_key)}
+
+    raw_keys = os.environ.get("AIAGENT_BACKUP_KEYS", "").strip()
+    if raw_keys:
+        try:
+            parsed = json.loads(raw_keys)
+            if not isinstance(parsed, dict) or "active" not in parsed or not isinstance(parsed.get("keys"), dict):
+                raise OpsError("invalid AIAGENT_BACKUP_KEYS JSON: expected {'active': ..., 'keys': {...}}")
+            act = str(parsed["active"])
+            resolved = {str(k): bytes.fromhex(str(v).strip()) for k, v in parsed["keys"].items()}
+        except OpsError:
+            raise
+        except (ValueError, KeyError, TypeError) as exc:
+            raise OpsError(f"invalid AIAGENT_BACKUP_KEYS format: {type(exc).__name__}") from exc
+        for k, v in resolved.items():
+            if len(v) != 32:
+                raise OpsError(f"backup key {k!r} must be 32 bytes")
+        if require_active and act not in resolved:
+            raise OpsError(f"active backup key {act!r} missing from AIAGENT_BACKUP_KEYS")
+        return (act if act in resolved else next(iter(resolved), None)), resolved
+
+    raw_single = (
+        os.environ.get("AIAGENT_BACKUP_ENCRYPTION_KEY", "").strip() or os.environ.get("AIAGENT_BACKUP_KEY", "").strip()
+    )
+    if not raw_single:
+        key_file = (
+            os.environ.get("AIAGENT_BACKUP_ENCRYPTION_KEY_FILE", "").strip()
+            or os.environ.get("AIAGENT_BACKUP_KEY_FILE", "").strip()
+        )
+        if key_file:
+            kf_path = Path(key_file)
+            if not kf_path.is_file():
+                raise OpsError(f"backup encryption key file not found: {key_file}")
+            raw_single = kf_path.read_text(encoding="utf-8").strip()
+            if not raw_single:
+                raise OpsError(f"backup encryption key file is empty: {key_file}")
+    if raw_single:
+        if len(raw_single) == 64:
+            try:
+                key_bytes = bytes.fromhex(raw_single)
+            except ValueError as exc:
+                raise OpsError("invalid 64-char hex backup encryption key") from exc
+        else:
+            key_bytes = hashlib.sha256(raw_single.encode("utf-8")).digest()
+        return "env-k1", {"env-k1": key_bytes}
+    return None, {}
+
+
+def _backup_aead_encrypt(key: bytes, plaintext: bytes, aad: bytes) -> bytes:
+    """In-memory NIST SP 800-38D AES-256-GCM helper for small payloads (nonce || ct || tag)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    nonce = os.urandom(12)
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+    encryptor.authenticate_additional_data(aad)
+    ct = encryptor.update(plaintext) + encryptor.finalize()
+    return nonce + ct + encryptor.tag
+
+
+def _backup_aead_decrypt(key: bytes, blob: bytes, aad: bytes) -> bytes:
+    """In-memory NIST SP 800-38D AES-256-GCM helper for small payloads (nonce || ct || tag)."""
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    if len(blob) < 28:
+        raise OpsError("restore refused: encrypted backup payload too short")
+    nonce, ct, tag = blob[:12], blob[12:-16], blob[-16:]
+    decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, tag)).decryptor()
+    decryptor.authenticate_additional_data(aad)
+    try:
+        return decryptor.update(ct) + decryptor.finalize()
+    except Exception as exc:
+        raise OpsError("restore refused: AEAD decryption/authentication failed (wrong key or tampered dump)") from exc
+
+
+def _backup_aead_encrypt_file(
+    key: bytes,
+    src_path: Path,
+    dst_path: Path,
+    aad: bytes,
+) -> dict[str, Any]:
+    """Stream-encrypt `src_path` to `dst_path` using NIST SP 800-38D AES-256-GCM in 64 KiB chunks.
+
+    Wire format: 12-byte random nonce || ciphertext || 16-byte GCM authentication tag.
+    Byte-for-byte compatible with `AESGCM(key).encrypt(nonce, plaintext, aad)`.
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    nonce = os.urandom(12)
+    encryptor = Cipher(algorithms.AES(key), modes.GCM(nonce)).encryptor()
+    encryptor.authenticate_additional_data(aad)
+
+    pt_hasher = hashlib.sha256()
+    enc_hasher = hashlib.sha256()
+    pt_bytes = 0
+    enc_bytes = 0
+
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with src_path.open("rb") as src_fh, dst_path.open("wb") as dst_fh:
+            dst_fh.write(nonce)
+            enc_hasher.update(nonce)
+            enc_bytes += len(nonce)
+            while True:
+                chunk = src_fh.read(_BACKUP_STREAM_CHUNK_BYTES)
+                if not chunk:
+                    break
+                pt_hasher.update(chunk)
+                pt_bytes += len(chunk)
+                ct_chunk = encryptor.update(chunk)
+                if ct_chunk:
+                    dst_fh.write(ct_chunk)
+                    enc_hasher.update(ct_chunk)
+                    enc_bytes += len(ct_chunk)
+            final_chunk = encryptor.finalize()
+            if final_chunk:
+                dst_fh.write(final_chunk)
+                enc_hasher.update(final_chunk)
+                enc_bytes += len(final_chunk)
+            tag = encryptor.tag
+            dst_fh.write(tag)
+            enc_hasher.update(tag)
+            enc_bytes += len(tag)
+            dst_fh.flush()
+    except Exception:
+        dst_path.unlink(missing_ok=True)
+        raise
+
+    return {
+        "nonce": nonce.hex(),
+        "sha256": pt_hasher.hexdigest(),
+        "encryptedSha256": enc_hasher.hexdigest(),
+        "bytes": pt_bytes,
+        "encryptedBytes": enc_bytes,
+        "cipher": _BACKUP_CIPHER_NAME,
+    }
+
+
+def _backup_aead_decrypt_file(
+    key: bytes,
+    src_path: Path,
+    dst_path: Path | None,
+    aad: bytes,
+    *,
+    expected_nonce_hex: str | None = None,
+    expected_encrypted_sha256: str | None = None,
+    expected_plaintext_sha256: str | None = None,
+    label: str = "dump",
+) -> dict[str, Any]:
+    """Stream-decrypt and authenticate `src_path` in 64 KiB chunks using NIST SP 800-38D AES-256-GCM.
+
+    When `dst_path` is provided, writes plaintext to a private 0o600 file and verifies the 16-byte
+    GCM authentication tag via `decryptor.finalize()` BEFORE returning; on ANY failure or tag
+    mismatch, `dst_path` is immediately unlinked so unverified plaintext never remains on disk.
+    When `dst_path` is None, verifies ciphertext integrity, GCM tag, and plaintext SHA-256 without
+    materializing plaintext on disk.
+    """
+    from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+    file_size = src_path.stat().st_size
+    if file_size < 28:
+        raise OpsError(f"restore refused: encrypted backup {label} payload too short")
+
+    if expected_encrypted_sha256 is not None:
+        actual_enc_sha = _sha256_file(src_path)
+        if not hmac.compare_digest(actual_enc_sha, expected_encrypted_sha256):
+            raise OpsError(f"restore refused: encrypted {label} checksum mismatch")
+
+    ct_len = file_size - 28
+    with src_path.open("rb") as src_fh:
+        nonce = src_fh.read(12)
+        if len(nonce) != 12:
+            raise OpsError(f"restore refused: encrypted backup {label} missing nonce")
+        if expected_nonce_hex is not None:
+            try:
+                expected_nonce = bytes.fromhex(expected_nonce_hex)
+            except ValueError as exc:
+                raise OpsError(f"restore refused: malformed nonce in manifest for {label}") from exc
+            if len(expected_nonce) != 12 or not hmac.compare_digest(nonce, expected_nonce):
+                raise OpsError(f"restore refused: nonce mismatch for encrypted {label}")
+        src_fh.seek(file_size - 16)
+        tag = src_fh.read(16)
+        if len(tag) != 16:
+            raise OpsError(f"restore refused: encrypted backup {label} missing GCM tag")
+        src_fh.seek(12)
+
+        decryptor = Cipher(algorithms.AES(key), modes.GCM(nonce, tag)).decryptor()
+        decryptor.authenticate_additional_data(aad)
+
+        pt_hasher = hashlib.sha256()
+        pt_bytes = 0
+        dst_fh = None
+        try:
+            if dst_path is not None:
+                dst_path.parent.mkdir(parents=True, exist_ok=True)
+                fd = os.open(str(dst_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                dst_fh = os.fdopen(fd, "wb")
+            remaining = ct_len
+            while remaining > 0:
+                chunk = src_fh.read(min(_BACKUP_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    raise OpsError(f"restore refused: unexpected EOF reading encrypted {label}")
+                remaining -= len(chunk)
+                pt_chunk = decryptor.update(chunk)
+                if pt_chunk:
+                    pt_hasher.update(pt_chunk)
+                    pt_bytes += len(pt_chunk)
+                    if dst_fh is not None:
+                        dst_fh.write(pt_chunk)
+            try:
+                final_chunk = decryptor.finalize()
+            except Exception as exc:
+                raise OpsError(
+                    f"restore refused: AEAD decryption/authentication failed (wrong key or tampered {label})"
+                ) from exc
+            if final_chunk:
+                pt_hasher.update(final_chunk)
+                pt_bytes += len(final_chunk)
+                if dst_fh is not None:
+                    dst_fh.write(final_chunk)
+            if dst_fh is not None:
+                dst_fh.flush()
+        except Exception:
+            if dst_fh is not None:
+                with contextlib.suppress(OSError):
+                    dst_fh.close()
+                dst_fh = None
+            if dst_path is not None:
+                dst_path.unlink(missing_ok=True)
+            raise
+        finally:
+            if dst_fh is not None:
+                dst_fh.close()
+
+    actual_pt_sha = pt_hasher.hexdigest()
+    if expected_plaintext_sha256 is not None and not hmac.compare_digest(actual_pt_sha, expected_plaintext_sha256):
+        if dst_path is not None:
+            dst_path.unlink(missing_ok=True)
+        raise OpsError(f"restore refused: decrypted {label} checksum mismatch")
+
+    return {"sha256": actual_pt_sha, "bytes": pt_bytes, "nonce": nonce.hex()}
+
+
+def _backup_manifest_hmac(key: bytes, manifest_bytes: bytes) -> str:
+    return hmac.new(key, manifest_bytes, hashlib.sha256).hexdigest()
+
+
+def _load_verified_reuse_bundle(
+    reuse_backup_dir: Path,
+    resolved_keyring: dict[str, bytes],
+) -> tuple[str, dict[tuple[str, str], dict[str, Any]]]:
+    """Pre-flight verify a prior encrypted backup bundle before reusing any encrypted artifacts."""
+    if not resolved_keyring:
+        raise OpsError("backup refused: reusing encrypted artifacts requires an active backup keyring")
+    manifest_path = reuse_backup_dir / "manifest.json"
+    manifest_sha_path = reuse_backup_dir / "manifest.sha256"
+    manifest_hmac_path = reuse_backup_dir / "manifest.hmac"
+    if not manifest_path.is_file() or not manifest_sha_path.is_file() or not manifest_hmac_path.is_file():
+        raise OpsError("backup refused: reuse_backup_dir missing manifest.json, manifest.sha256, or manifest.hmac")
+    expected_sha = manifest_sha_path.read_text(encoding="utf-8").strip().split()[0]
+    if not hmac.compare_digest(expected_sha, _sha256_file(manifest_path)):
+        raise OpsError("backup refused: reuse_backup_dir manifest.sha256 mismatch")
+    manifest_bytes = manifest_path.read_bytes()
+    hmac_line = manifest_hmac_path.read_text(encoding="utf-8").strip()
+    if ":" not in hmac_line:
+        raise OpsError("backup refused: malformed reuse_backup_dir manifest.hmac")
+    hmac_kid, expected_mac = hmac_line.split(":", 1)
+    hmac_secret = resolved_keyring.get(hmac_kid)
+    if hmac_secret is None:
+        raise OpsError(f"backup refused: missing key {hmac_kid!r} to verify reuse_backup_dir manifest.hmac")
+    if not hmac.compare_digest(expected_mac, _backup_manifest_hmac(hmac_secret, manifest_bytes)):
+        raise OpsError("backup refused: reuse_backup_dir manifest.hmac mismatch")
+    prior_manifest = json.loads(manifest_bytes.decode("utf-8"))
+    if not isinstance(prior_manifest, dict) or not isinstance(prior_manifest.get("encryption"), dict):
+        raise OpsError("backup refused: reuse_backup_dir is not an encrypted backup bundle")
+    prior_backup_id = str(prior_manifest.get("backupId", "")).strip()
+    if not prior_backup_id:
+        raise OpsError("backup refused: reuse_backup_dir missing backupId")
+    index: dict[tuple[str, str], dict[str, Any]] = {}
+    for item in prior_manifest.get("artifacts", []):
+        if isinstance(item, dict) and "label" in item and "relativePath" in item:
+            index[(str(item["label"]), str(item["relativePath"]))] = item
+    return prior_backup_id, index
+
+
+def _verify_reusable_encrypted_artifact(
+    reuse_backup_dir: Path,
+    prior_item: dict[str, Any],
+    resolved_keyring: dict[str, bytes],
+    prior_backup_id: str,
+    *,
+    expected_plaintext_sha256: str,
+    expected_plaintext_bytes: int,
+) -> tuple[Path, dict[str, Any]]:
+    """Verify confidentiality envelope and AEAD/SHA-256 integrity of a pre-encrypted artifact before reuse."""
+    bundle_path_str = str(prior_item.get("bundlePath", ""))
+    if prior_item.get("cipher") != _BACKUP_CIPHER_NAME:
+        raise OpsError(
+            f"backup refused: reusable artifact {bundle_path_str!r} is not encrypted with {_BACKUP_CIPHER_NAME}"
+        )
+    art_kid = str(prior_item.get("keyId", "")).strip()
+    art_key = resolved_keyring.get(art_kid)
+    if art_key is None:
+        raise OpsError(f"backup refused: missing key {art_kid!r} to verify reusable artifact {bundle_path_str!r}")
+    nonce_hex = str(prior_item.get("nonce", "")).strip()
+    enc_sha = str(prior_item.get("encryptedSha256", "")).strip()
+    if len(nonce_hex) != 24 or len(enc_sha) != 64:
+        raise OpsError(f"backup refused: reusable artifact {bundle_path_str!r} has invalid confidentiality envelope")
+    prior_file = _safe_bundle_subpath(reuse_backup_dir, bundle_path_str, field_name="reuse artifact.bundlePath")
+    if not prior_file.is_file():
+        raise OpsError(f"backup refused: reusable artifact file missing: {bundle_path_str!r}")
+    if prior_file.stat().st_size != expected_plaintext_bytes + 28:
+        raise OpsError(
+            f"backup refused: reusable artifact {bundle_path_str!r} envelope size mismatch "
+            "(raw plaintext or truncated container)"
+        )
+    aad_str = str(
+        prior_item.get("aad")
+        or f"aiagent-backup-artifact-v1:{prior_backup_id}:{prior_item['label']}/{prior_item['relativePath']}:{art_kid}"
+    )
+    # Cryptographically authenticate ciphertext (SHA-256 + nonce + AES-256-GCM tag + plaintext SHA-256)
+    # in bounded 64 KiB streaming chunks without writing plaintext to disk.
+    try:
+        _backup_aead_decrypt_file(
+            art_key,
+            prior_file,
+            None,
+            aad_str.encode("utf-8"),
+            expected_nonce_hex=nonce_hex,
+            expected_encrypted_sha256=enc_sha,
+            expected_plaintext_sha256=expected_plaintext_sha256,
+            label=f"reusable artifact {bundle_path_str}",
+        )
+    except OpsError as exc:
+        raise OpsError(f"backup refused: reusable artifact verification failed ({exc})") from exc
+    return prior_file, {
+        "nonce": nonce_hex,
+        "keyId": art_kid,
+        "encryptedSha256": enc_sha,
+        "encryptedBytes": prior_file.stat().st_size,
+        "cipher": _BACKUP_CIPHER_NAME,
+        "aad": aad_str,
+    }
+
+
 def backup(
     paths: DeployPaths,
     owner_dsn: str,
@@ -3658,6 +4066,10 @@ def backup(
     artifact_dirs: dict[str, Path] | None = None,
     key_ref_files: dict[str, Path] | None = None,
     db_format: str = "auto",
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
+    reuse_backup_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Create a manifest-verified, secret-free backup bundle (DB + encrypted artifacts + key references).
 
@@ -3667,7 +4079,28 @@ def backup(
         raise OpsError("db_format must be 'auto', 'pg_custom', or 'logical'")
     if backup_dir.exists() and any(backup_dir.iterdir()):
         raise OpsError(f"backup target directory is not empty: {backup_dir}")
-    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    # Pre-flight key validation BEFORE creating any directory, connecting to DB, dumping, or writing files.
+    eff_key_id, resolved_keyring = _load_backup_keyring(
+        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id
+    )
+    if eff_key_id is None and resolve_profile() == "production":
+        raise OpsError(
+            "backup refused: production profile requires "
+            "AIAGENT_BACKUP_ENCRYPTION_KEY/AIAGENT_BACKUP_KEY/AIAGENT_BACKUP_KEYS or encryption_key"
+        )
+
+    reuse_prior_id: str | None = None
+    reuse_index: dict[tuple[str, str], dict[str, Any]] = {}
+    if reuse_backup_dir is not None:
+        reuse_prior_id, reuse_index = _load_verified_reuse_bundle(reuse_backup_dir, resolved_keyring)
+
+    use_pg_dump = db_format == "pg_custom" or (db_format == "auto" and shutil.which("pg_dump") is not None)
+    pg_dump_bin: str | None = None
+    if use_pg_dump:
+        pg_dump_bin = shutil.which("pg_dump")
+        if not pg_dump_bin:
+            raise OpsError("pg_dump binary not found")
 
     with connect(owner_dsn) as c:
         ctrl = c.execute(
@@ -3678,105 +4111,197 @@ def backup(
             raise OpsError("schema_control missing; cannot back up uninitialized database")
         pg_ver_row = c.execute("SELECT current_setting('server_version') AS v").fetchone()
 
-    use_pg_dump = db_format == "pg_custom" or (db_format == "auto" and shutil.which("pg_dump") is not None)
-    if use_pg_dump:
-        pg_dump_bin = shutil.which("pg_dump")
-        if not pg_dump_bin:
-            raise OpsError("pg_dump binary not found")
-        dump_name = "db.dump"
-        dump_path = backup_dir / dump_name
-        res = _run_cmd(
-            [pg_dump_bin, "--format=custom", "--no-owner", "--no-privileges", "-f", str(dump_path)],
-            env=_pg_env_from_dsn(owner_dsn),
-            timeout=600,
-        )
-        if res.returncode != 0:
-            raise OpsError(f"pg_dump failed (rc={res.returncode}): {res.stderr.strip()}")
-        actual_format = "pg_custom"
-    else:
-        dump_name = "db.logical.json"
-        dump_path = backup_dir / dump_name
-        _logical_dump_db(owner_dsn, dump_path)
-        actual_format = "logical-json-v1"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+    backup_id = uuid7()
 
-    artifacts_manifest: list[dict[str, Any]] = []
-    art_root = backup_dir / "artifacts"
-    for label, src_dir in sorted((artifact_dirs or {}).items()):
-        if not src_dir.is_dir():
-            continue
-        for src_file in sorted(p for p in src_dir.rglob("*") if p.is_file()):
-            rel = src_file.relative_to(src_dir).as_posix()
-            dest = art_root / label / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dest)
-            artifacts_manifest.append(
-                {
-                    "label": label,
-                    "relativePath": rel,
-                    "bundlePath": f"artifacts/{label}/{rel}",
-                    "bytes": dest.stat().st_size,
-                    "sha256": _sha256_file(dest),
-                }
+    _temp_stage_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if eff_key_id is not None:
+            _temp_stage_dir = tempfile.TemporaryDirectory(prefix="aiagent-backup-stage-")
+            os.chmod(_temp_stage_dir.name, 0o700)
+            stage_root = Path(_temp_stage_dir.name)
+        else:
+            stage_root = backup_dir
+
+        if use_pg_dump:
+            assert pg_dump_bin is not None
+            dump_name = "db.dump"
+            dump_path = stage_root / dump_name
+            res = _run_cmd(
+                [pg_dump_bin, "--format=custom", "--no-owner", "--no-privileges", "-f", str(dump_path)],
+                env=_pg_env_from_dsn(owner_dsn),
+                timeout=600,
             )
+            if res.returncode != 0:
+                raise OpsError(f"pg_dump failed (rc={res.returncode}): {res.stderr.strip()}")
+            actual_format = "pg_custom"
+        else:
+            dump_name = "db.logical.json"
+            dump_path = stage_root / dump_name
+            _logical_dump_db(owner_dsn, dump_path)
+            actual_format = "logical-json-v1"
 
-    key_refs: dict[str, Any] = {}
-    forbidden_secrets: list[str] = []
-    for kname, kpath in sorted((key_ref_files or {}).items()):
-        if kpath.is_file():
-            raw_bytes = kpath.read_bytes()
-            raw_text = raw_bytes.decode("utf-8", errors="ignore").strip()
-            if raw_text:
-                forbidden_secrets.append(raw_text)
-            key_refs[kname] = {
-                "present": True,
-                "sha256Prefix": hashlib.sha256(raw_bytes).hexdigest()[:16],
+        encryption_meta: dict[str, Any] | None = None
+        if eff_key_id is not None:
+            enc_key = resolved_keyring[eff_key_id]
+            enc_name = f"{dump_name}.enc"
+            enc_path = backup_dir / enc_name
+            aad = f"aiagent-backup-v1:{backup_id}:{dump_name}:{eff_key_id}".encode()
+            dump_enc_info = _backup_aead_encrypt_file(enc_key, dump_path, enc_path, aad)
+            dump_path.unlink(missing_ok=True)
+            plaintext_dump_sha = dump_enc_info["sha256"]
+            encryption_meta = {
+                "algorithm": _BACKUP_CIPHER_NAME,
+                "cipher": _BACKUP_CIPHER_NAME,
+                "keyId": eff_key_id,
+                "nonce": dump_enc_info["nonce"],
+                "encryptedDumpFile": enc_name,
+                "encryptedDumpSha256": dump_enc_info["encryptedSha256"],
+                "artifactsEncrypted": True,
             }
         else:
-            key_refs[kname] = {"present": False}
+            plaintext_dump_sha = _sha256_file(dump_path)
 
-    backup_id = uuid7()
-    manifest: dict[str, Any] = {
-        "schemaVersion": 1,
-        "backupId": backup_id,
-        "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        "dbVersion": str(pg_ver_row["v"]) if pg_ver_row else "unknown",
-        "appSchemaVersion": int(ctrl["schema_version"]),
-        "minCompatibleReader": int(ctrl["min_compatible_reader"]),
-        "minCompatibleWriter": int(ctrl["min_compatible_writer"]),
-        "restoreIncarnation": int(ctrl["restore_incarnation"]),
-        "dbDumpFile": dump_name,
-        "dbDumpFormat": actual_format,
-        "dbDumpSha256": _sha256_file(dump_path),
-        "artifacts": artifacts_manifest,
-        "keyRefs": key_refs,
-        "containsPlaintextSecrets": False,
-        "state": "SEALED",
-        "restoreVerified": False,
-    }
-    assert_secret_free_payload(manifest, forbidden_values=tuple(forbidden_secrets))
+        artifacts_manifest: list[dict[str, Any]] = []
+        art_root = backup_dir / "artifacts"
+        for label, src_dir in sorted((artifact_dirs or {}).items()):
+            _validate_safe_path_str(label, field_name="artifact label", allow_absolute=False)
+            if not src_dir.is_dir():
+                continue
+            for src_file in sorted(p for p in src_dir.rglob("*") if p.is_file()):
+                rel = src_file.relative_to(src_dir).as_posix()
+                if eff_key_id is not None:
+                    enc_key = resolved_keyring[eff_key_id]
+                    bundle_rel = f"artifacts/{label}/{rel}.enc"
+                    dest = art_root / label / f"{rel}.enc"
+                    prior_item = reuse_index.get((label, rel))
+                    reused = False
+                    if prior_item is not None and reuse_backup_dir is not None and reuse_prior_id is not None:
+                        src_sha = _sha256_file(src_file)
+                        src_size = src_file.stat().st_size
+                        if prior_item.get("sha256") == src_sha and int(prior_item.get("bytes", -1)) == src_size:
+                            prior_file, verified_meta = _verify_reusable_encrypted_artifact(
+                                reuse_backup_dir,
+                                prior_item,
+                                resolved_keyring,
+                                reuse_prior_id,
+                                expected_plaintext_sha256=src_sha,
+                                expected_plaintext_bytes=src_size,
+                            )
+                            _stream_copy_file(prior_file, dest)
+                            artifacts_manifest.append(
+                                {
+                                    "label": label,
+                                    "relativePath": rel,
+                                    "bundlePath": bundle_rel,
+                                    "bytes": src_size,
+                                    "encryptedBytes": verified_meta["encryptedBytes"],
+                                    "sha256": src_sha,
+                                    "encryptedSha256": verified_meta["encryptedSha256"],
+                                    "nonce": verified_meta["nonce"],
+                                    "keyId": verified_meta["keyId"],
+                                    "cipher": verified_meta["cipher"],
+                                    "aad": verified_meta["aad"],
+                                    "reusedFromBackupId": reuse_prior_id,
+                                }
+                            )
+                            reused = True
+                    if not reused:
+                        art_aad_str = f"aiagent-backup-artifact-v1:{backup_id}:{label}/{rel}:{eff_key_id}"
+                        art_enc_info = _backup_aead_encrypt_file(enc_key, src_file, dest, art_aad_str.encode("utf-8"))
+                        artifacts_manifest.append(
+                            {
+                                "label": label,
+                                "relativePath": rel,
+                                "bundlePath": bundle_rel,
+                                "bytes": art_enc_info["bytes"],
+                                "encryptedBytes": art_enc_info["encryptedBytes"],
+                                "sha256": art_enc_info["sha256"],
+                                "encryptedSha256": art_enc_info["encryptedSha256"],
+                                "nonce": art_enc_info["nonce"],
+                                "keyId": eff_key_id,
+                                "cipher": _BACKUP_CIPHER_NAME,
+                                "aad": art_aad_str,
+                            }
+                        )
+                else:
+                    dest = art_root / label / rel
+                    _stream_copy_file(src_file, dest)
+                    artifacts_manifest.append(
+                        {
+                            "label": label,
+                            "relativePath": rel,
+                            "bundlePath": f"artifacts/{label}/{rel}",
+                            "bytes": dest.stat().st_size,
+                            "sha256": _sha256_file(dest),
+                        }
+                    )
 
-    manifest_path = backup_dir / "manifest.json"
-    manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
-    manifest_path.write_bytes(manifest_bytes)
-    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
-    (backup_dir / "manifest.sha256").write_text(f"{manifest_sha}  manifest.json\n", encoding="utf-8")
+        key_refs: dict[str, Any] = {}
+        forbidden_secrets: list[str] = []
+        for kname, kpath in sorted((key_ref_files or {}).items()):
+            if kpath.is_file():
+                raw_bytes = kpath.read_bytes()
+                raw_text = raw_bytes.decode("utf-8", errors="ignore").strip()
+                if raw_text:
+                    forbidden_secrets.append(raw_text)
+                key_refs[kname] = {
+                    "present": True,
+                    "sha256Prefix": hashlib.sha256(raw_bytes).hexdigest()[:16],
+                }
+            else:
+                key_refs[kname] = {"present": False}
 
-    summary = {
-        "kind": "ops_backup",
-        "backupId": backup_id,
-        "backupSucceeded": True,
-        "restoreVerified": False,
-        "backupDir": str(backup_dir),
-        "manifestPath": str(manifest_path),
-        "manifestSha256": manifest_sha,
-        "dbDumpFormat": actual_format,
-        "dbDumpSha256": manifest["dbDumpSha256"],
-        "appSchemaVersion": manifest["appSchemaVersion"],
-        "restoreIncarnation": manifest["restoreIncarnation"],
-        "artifactCount": len(artifacts_manifest),
-    }
-    _record_ops_audit(paths, "backup", summary)
-    return summary
+        manifest: dict[str, Any] = {
+            "schemaVersion": 2 if encryption_meta is not None else 1,
+            "backupId": backup_id,
+            "createdAt": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+            "dbVersion": str(pg_ver_row["v"]) if pg_ver_row else "unknown",
+            "appSchemaVersion": int(ctrl["schema_version"]),
+            "minCompatibleReader": int(ctrl["min_compatible_reader"]),
+            "minCompatibleWriter": int(ctrl["min_compatible_writer"]),
+            "restoreIncarnation": int(ctrl["restore_incarnation"]),
+            "dbDumpFile": dump_name,
+            "dbDumpFormat": actual_format,
+            "dbDumpSha256": plaintext_dump_sha,
+            "artifacts": artifacts_manifest,
+            "keyRefs": key_refs,
+            "containsPlaintextSecrets": False,
+            "state": "SEALED",
+            "restoreVerified": False,
+        }
+        if encryption_meta is not None:
+            manifest["encryption"] = encryption_meta
+        assert_secret_free_payload(manifest, forbidden_values=tuple(forbidden_secrets))
+
+        manifest_path = backup_dir / "manifest.json"
+        manifest_bytes = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True).encode("utf-8")
+        manifest_path.write_bytes(manifest_bytes)
+        manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+        (backup_dir / "manifest.sha256").write_text(f"{manifest_sha}  manifest.json\n", encoding="utf-8")
+        if eff_key_id is not None:
+            mac = _backup_manifest_hmac(resolved_keyring[eff_key_id], manifest_bytes)
+            (backup_dir / "manifest.hmac").write_text(f"{eff_key_id}:{mac}\n", encoding="utf-8")
+
+        summary = {
+            "kind": "ops_backup",
+            "backupId": backup_id,
+            "backupSucceeded": True,
+            "restoreVerified": False,
+            "backupDir": str(backup_dir),
+            "manifestPath": str(manifest_path),
+            "manifestSha256": manifest_sha,
+            "dbDumpFormat": actual_format,
+            "dbDumpSha256": manifest["dbDumpSha256"],
+            "appSchemaVersion": manifest["appSchemaVersion"],
+            "restoreIncarnation": manifest["restoreIncarnation"],
+            "artifactCount": len(artifacts_manifest),
+        }
+        _record_ops_audit(paths, "backup", summary)
+        return summary
+    finally:
+        if _temp_stage_dir is not None:
+            _temp_stage_dir.cleanup()
 
 
 def restore(
@@ -3786,6 +4311,9 @@ def restore(
     target_dsn: str,
     artifact_restore_dir: Path | None = None,
     ack_isolated_target: bool = False,
+    encryption_key: bytes | None = None,
+    keyring: dict[str, bytes] | None = None,
+    active_key_id: str = "k1",
 ) -> dict[str, Any]:
     """Verify manifest integrity, restore into an isolated target DB, and force post-restore quarantine (DEP-05)."""
     if not ack_isolated_target:
@@ -3805,89 +4333,210 @@ def restore(
     if manifest.get("containsPlaintextSecrets") is not False:
         raise OpsError("restore refused: unexpected manifest plaintext secret flag")
 
-    dump_path = backup_dir / str(manifest["dbDumpFile"])
-    if not dump_path.is_file():
-        raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
-    if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
-        raise OpsError("restore refused: DB dump checksum mismatch")
+    _, resolved_keyring = _load_backup_keyring(
+        encryption_key=encryption_key, keyring=keyring, active_key_id=active_key_id, require_active=False
+    )
+    enc_meta = manifest.get("encryption")
+    is_prod = resolve_profile() == "production"
+    manifest_hmac_path = backup_dir / "manifest.hmac"
+    manifest_raw_bytes = manifest_path.read_bytes()
+    require_hmac = bool(enc_meta is not None or is_prod or resolved_keyring)
+    if require_hmac and not manifest_hmac_path.is_file():
+        raise OpsError("restore refused: manifest.hmac missing (required for encrypted/production backups)")
+    if (is_prod or resolved_keyring) and not isinstance(enc_meta, dict):
+        raise OpsError("restore refused: plaintext backup bundle rejected when encryption is required")
+    if manifest_hmac_path.is_file():
+        hmac_line = manifest_hmac_path.read_text(encoding="utf-8").strip()
+        if ":" not in hmac_line:
+            raise OpsError("restore refused: malformed manifest.hmac")
+        hmac_kid, expected_mac = hmac_line.split(":", 1)
+        hmac_secret = resolved_keyring.get(hmac_kid)
+        if hmac_secret is None:
+            raise OpsError(f"restore refused: missing backup key {hmac_kid!r} for manifest.hmac verification")
+        actual_mac = _backup_manifest_hmac(hmac_secret, manifest_raw_bytes)
+        if not hmac.compare_digest(expected_mac, actual_mac):
+            raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
 
-    for item in manifest.get("artifacts", []):
-        art_file = backup_dir / str(item["bundlePath"])
-        if not art_file.is_file():
-            raise OpsError(f"restore refused: missing artifact {item['bundlePath']}")
-        if not hmac.compare_digest(_sha256_file(art_file), str(item["sha256"])):
-            raise OpsError(f"restore refused: artifact checksum mismatch for {item['bundlePath']}")
+    _temp_decrypt_dir: tempfile.TemporaryDirectory[str] | None = None
+    try:
+        if isinstance(enc_meta, dict):
+            enc_algo = str(enc_meta.get("cipher") or enc_meta.get("algorithm") or "")
+            if enc_algo != _BACKUP_CIPHER_NAME:
+                raise OpsError(f"restore refused: unsupported encryption cipher {enc_algo!r}")
+            enc_kid = str(enc_meta.get("keyId", ""))
+            dec_key = resolved_keyring.get(enc_kid)
+            if dec_key is None:
+                raise OpsError(f"restore refused: missing decryption key {enc_kid!r}")
+            enc_path = _safe_bundle_subpath(
+                backup_dir, str(enc_meta["encryptedDumpFile"]), field_name="encryptedDumpFile"
+            )
+            if not enc_path.is_file():
+                raise OpsError(f"restore refused: missing encrypted DB dump file {enc_path.name}")
+            _temp_decrypt_dir = tempfile.TemporaryDirectory(prefix="aiagent-restore-")
+            os.chmod(_temp_decrypt_dir.name, 0o700)
+            dump_path = _safe_bundle_subpath(
+                Path(_temp_decrypt_dir.name), str(manifest["dbDumpFile"]), field_name="dbDumpFile"
+            )
+            aad = f"aiagent-backup-v1:{manifest['backupId']}:{manifest['dbDumpFile']}:{enc_kid}".encode()
+            _backup_aead_decrypt_file(
+                dec_key,
+                enc_path,
+                dump_path,
+                aad,
+                expected_nonce_hex=str(enc_meta["nonce"]) if enc_meta.get("nonce") else None,
+                expected_encrypted_sha256=str(enc_meta["encryptedDumpSha256"]),
+                expected_plaintext_sha256=str(manifest["dbDumpSha256"]),
+                label="DB dump",
+            )
+        else:
+            dump_path = _safe_bundle_subpath(backup_dir, str(manifest["dbDumpFile"]), field_name="dbDumpFile")
+            if not dump_path.is_file():
+                raise OpsError(f"restore refused: missing DB dump file {dump_path.name}")
+            if not hmac.compare_digest(_sha256_file(dump_path), str(manifest["dbDumpSha256"])):
+                raise OpsError("restore refused: DB dump checksum mismatch")
 
-    # Refuse restoring directly over a live non-empty database unless it is empty/freshly created.
-    with connect(target_dsn) as c:
-        has_agent = c.execute("SELECT to_regclass('agent.tenants') AS t").fetchone()["t"] is not None  # type: ignore[index]
-        if has_agent:
-            raise OpsError("restore refused: target database already contains schema; restore into a fresh isolated DB")
-
-    if artifact_restore_dir is not None:
-        if artifact_restore_dir.exists() and any(artifact_restore_dir.iterdir()):
-            raise OpsError(f"restore refused: artifact target directory is not empty: {artifact_restore_dir}")
-        artifact_restore_dir.mkdir(parents=True, exist_ok=True)
+        require_encrypted_artifacts = bool(isinstance(enc_meta, dict) or is_prod or resolved_keyring)
+        staged_artifacts: list[tuple[Path, str, str, str]] = []
         for item in manifest.get("artifacts", []):
-            src = backup_dir / str(item["bundlePath"])
-            dest = artifact_restore_dir / str(item["label"]) / str(item["relativePath"])
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src, dest)
-            if not hmac.compare_digest(_sha256_file(dest), str(item["sha256"])):
-                raise OpsError(f"restore verification failed on restored artifact {item['relativePath']}")
+            art_bundle_path = str(item["bundlePath"])
+            art_file = _safe_bundle_subpath(backup_dir, art_bundle_path, field_name="artifact.bundlePath")
+            if not art_file.is_file():
+                raise OpsError(f"restore refused: missing artifact {art_bundle_path}")
+            if require_encrypted_artifacts:
+                if item.get("cipher") != _BACKUP_CIPHER_NAME:
+                    raise OpsError(
+                        f"restore refused: plaintext or unsupported artifact {art_bundle_path!r} "
+                        f"rejected in encrypted backup (expected {_BACKUP_CIPHER_NAME})"
+                    )
+                art_kid = str(item.get("keyId", "")).strip()
+                art_key = resolved_keyring.get(art_kid)
+                if art_key is None:
+                    raise OpsError(
+                        f"restore refused: missing decryption key {art_kid!r} for artifact {art_bundle_path}"
+                    )
+                art_nonce = str(item.get("nonce", "")).strip()
+                art_enc_sha = str(item.get("encryptedSha256", "")).strip()
+                if len(art_nonce) != 24 or len(art_enc_sha) != 64:
+                    raise OpsError(f"restore refused: malformed encryption metadata for artifact {art_bundle_path}")
+                art_aad = str(
+                    item.get("aad")
+                    or f"aiagent-backup-artifact-v1:{manifest['backupId']}:{item['label']}/{item['relativePath']}:{art_kid}"
+                ).encode("utf-8")
+                staged_dest: Path | None = None
+                if artifact_restore_dir is not None:
+                    if _temp_decrypt_dir is None:
+                        _temp_decrypt_dir = tempfile.TemporaryDirectory(prefix="aiagent-restore-")
+                        os.chmod(_temp_decrypt_dir.name, 0o700)
+                    staged_dest = _safe_bundle_subpath(
+                        Path(_temp_decrypt_dir.name) / "artifacts",
+                        f"{item['label']}/{item['relativePath']}",
+                        field_name="artifact.relativePath",
+                    )
+                _backup_aead_decrypt_file(
+                    art_key,
+                    art_file,
+                    staged_dest,
+                    art_aad,
+                    expected_nonce_hex=art_nonce,
+                    expected_encrypted_sha256=art_enc_sha,
+                    expected_plaintext_sha256=str(item["sha256"]),
+                    label=f"artifact {art_bundle_path}",
+                )
+                if staged_dest is not None:
+                    staged_artifacts.append(
+                        (staged_dest, str(item["label"]), str(item["relativePath"]), str(item["sha256"]))
+                    )
+            elif not hmac.compare_digest(_sha256_file(art_file), str(item["sha256"])):
+                raise OpsError(f"restore refused: artifact checksum mismatch for {art_bundle_path}")
 
-    fmt = manifest.get("dbDumpFormat")
-    if fmt == "pg_custom":
-        pg_restore_bin = shutil.which("pg_restore")
-        if not pg_restore_bin:
-            raise OpsError("pg_restore binary not found for pg_custom dump")
-        pg_env = _pg_env_from_dsn(target_dsn)
-        res = _run_cmd(
-            [
-                pg_restore_bin,
-                "--clean",
-                "--if-exists",
-                "--no-owner",
-                "--no-privileges",
-                "-d",
-                pg_env["PGDATABASE"],
-                str(dump_path),
-            ],
-            env=pg_env,
-            timeout=600,
-        )
-        if res.returncode != 0:
-            raise OpsError(f"pg_restore failed (rc={res.returncode}): {res.stderr.strip()}")
-    elif fmt == "logical-json-v1":
-        _logical_restore_db(target_dsn, dump_path)
-    else:
-        raise OpsError(f"unsupported backup dump format: {fmt!r}")
+        # Refuse restoring directly over a live non-empty database unless it is empty/freshly created.
+        with connect(target_dsn) as c:
+            has_agent = c.execute("SELECT to_regclass('agent.tenants') AS t").fetchone()["t"] is not None  # type: ignore[index]
+            if has_agent:
+                raise OpsError(
+                    "restore refused: target database already contains schema; restore into a fresh isolated DB"
+                )
 
-    quarantine = admin.quarantine_after_restore(target_dsn)
-    with connect(target_dsn) as c:
-        migrate.check_compatible(c, writer=True)
-        unknown_effects = c.execute(
-            "SELECT count(*) AS n FROM agent.side_effect_records WHERE outcome_code = 'UNKNOWN'"
-        ).fetchone()
-        unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
+        if artifact_restore_dir is not None:
+            if artifact_restore_dir.exists() and any(artifact_restore_dir.iterdir()):
+                raise OpsError(f"restore refused: artifact target directory is not empty: {artifact_restore_dir}")
+            artifact_restore_dir.mkdir(parents=True, exist_ok=True)
+            if require_encrypted_artifacts:
+                for staged_path, art_label, art_rel, expected_sha in staged_artifacts:
+                    dest = _safe_bundle_subpath(
+                        artifact_restore_dir, f"{art_label}/{art_rel}", field_name="artifact.relativePath"
+                    )
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(staged_path), str(dest))
+                    if not hmac.compare_digest(_sha256_file(dest), expected_sha):
+                        raise OpsError(f"restore verification failed on restored artifact {art_rel}")
+            else:
+                for item in manifest.get("artifacts", []):
+                    src = _safe_bundle_subpath(backup_dir, str(item["bundlePath"]), field_name="artifact.bundlePath")
+                    dest = _safe_bundle_subpath(
+                        artifact_restore_dir,
+                        f"{item['label']}/{item['relativePath']}",
+                        field_name="artifact.relativePath",
+                    )
+                    _stream_copy_file(src, dest)
+                    if not hmac.compare_digest(_sha256_file(dest), str(item["sha256"])):
+                        raise OpsError(f"restore verification failed on restored artifact {item['relativePath']}")
 
-    report = {
-        "kind": "ops_restore",
-        "backupId": manifest["backupId"],
-        "restoreSucceeded": True,
-        "quarantined": True,
-        "dispatchPaused": True,
-        "incarnation": quarantine["incarnation"],
-        "quarantineDetails": quarantine,
-        "unknownEffectsCount": unknown_cnt,
-        "targetDatabase": redact_dsn(target_dsn),
-        "nextStep": (
-            "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
-        ),
-    }
-    _record_ops_audit(paths, "restore", report)
-    assert_secret_free_payload(report)
-    return report
+        fmt = manifest.get("dbDumpFormat")
+        if fmt == "pg_custom":
+            pg_restore_bin = shutil.which("pg_restore")
+            if not pg_restore_bin:
+                raise OpsError("pg_restore binary not found for pg_custom dump")
+            pg_env = _pg_env_from_dsn(target_dsn)
+            res = _run_cmd(
+                [
+                    pg_restore_bin,
+                    "--clean",
+                    "--if-exists",
+                    "--no-owner",
+                    "--no-privileges",
+                    "-d",
+                    pg_env["PGDATABASE"],
+                    str(dump_path),
+                ],
+                env=pg_env,
+                timeout=600,
+            )
+            if res.returncode != 0:
+                raise OpsError(f"pg_restore failed (rc={res.returncode}): {res.stderr.strip()}")
+        elif fmt == "logical-json-v1":
+            _logical_restore_db(target_dsn, dump_path)
+        else:
+            raise OpsError(f"unsupported backup dump format: {fmt!r}")
+
+        quarantine = admin.quarantine_after_restore(target_dsn)
+        with connect(target_dsn) as c:
+            migrate.check_compatible(c, writer=True)
+            unknown_effects = c.execute(
+                "SELECT count(*) AS n FROM agent.side_effect_records WHERE outcome_code = 'UNKNOWN'"
+            ).fetchone()
+            unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
+
+        report = {
+            "kind": "ops_restore",
+            "backupId": manifest["backupId"],
+            "restoreSucceeded": True,
+            "quarantined": True,
+            "dispatchPaused": True,
+            "incarnation": quarantine["incarnation"],
+            "quarantineDetails": quarantine,
+            "unknownEffectsCount": unknown_cnt,
+            "targetDatabase": redact_dsn(target_dsn),
+            "nextStep": (
+                "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
+            ),
+        }
+        _record_ops_audit(paths, "restore", report)
+        assert_secret_free_payload(report)
+        return report
+    finally:
+        if _temp_decrypt_dir is not None:
+            _temp_decrypt_dir.cleanup()
 
 
 # ------------------------------------------------------------------ R2-08 Attestation Renewal, Restart & Update Lifecycle

@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import quote
@@ -30,12 +30,22 @@ from aiagent_artifact_generation.store import (
     load_artgen_key_ring_from_env,
 )
 from aiagent_artifact_generation.worker import ArtifactWorker, SubprocessArtifactWorker
+from aiagent_core.capability_gate import (
+    CapabilityDeniedError,
+    evaluate_capability,
+    require_capability,
+)
 from aiagent_core.resources import ResourceClass, ResourceExhaustedError, ResourceGovernor
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
+
+
+def _artgen_runtime_probe(eff_profile: str, _env: Mapping[str, str]) -> tuple[bool, str, tuple[str, ...]]:
+    allowed, reason = artgen_availability_decision(profile=eff_profile)
+    return allowed, reason, () if allowed else (reason.lower(),)
 
 
 def build_artifact_gen_router(
@@ -64,9 +74,14 @@ def build_artifact_gen_router(
         return Path(tempfile.gettempdir()) / "aiagent-artifact-gen"
 
     def get_service() -> ArtifactGenerationService:
-        allowed, reason = artgen_availability_decision(profile=profile)
-        if not allowed:
-            raise HTTPException(503, detail={"error": reason})
+        try:
+            require_capability(
+                "artifact_generation",
+                profile=profile,
+                runtime_probe=_artgen_runtime_probe,
+            )
+        except CapabilityDeniedError as exc:
+            raise HTTPException(exc.http_status, detail={"error": exc.reason}) from None
         with lock:
             if "service" not in holder:
                 limits = GenerationLimits()
@@ -146,14 +161,19 @@ def build_artifact_gen_router(
         return parsed
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
-        allowed, reason = artgen_availability_decision(profile=profile)
+    async def capabilities(_p: P) -> JSONResponse:
+        decision = evaluate_capability(
+            "artifact_generation",
+            profile=profile,
+            runtime_probe=_artgen_runtime_probe,
+        )
         deck_info = deck_backend_status()
-        if not allowed:
+        if not decision.allowed:
             return JSONResponse(
                 {
                     "enabled": False,
-                    "reason": reason,
+                    "reason": decision.reason,
+                    "capabilityGate": decision.to_dict(),
                     "formats": [],
                     "formatCapabilities": {},
                     "reviseModes": [],
@@ -171,6 +191,7 @@ def build_artifact_gen_router(
             {
                 "enabled": True,
                 "reason": "OK",
+                "capabilityGate": decision.to_dict(),
                 "formats": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"],
                 "formatCapabilities": FORMAT_CAPABILITIES,
                 "reviseModes": ["plan_regeneration"],

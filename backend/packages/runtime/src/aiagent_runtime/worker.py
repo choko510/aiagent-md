@@ -18,6 +18,8 @@ from datetime import UTC, datetime
 from typing import Any
 
 from aiagent_core import config, control, resources
+from aiagent_core import metrics as core_metrics
+from aiagent_core import telemetry as core_telemetry
 from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
@@ -26,6 +28,7 @@ from aiagent_core.recovery_observability import ObservabilityCostTracer, Restore
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
+from aiagent_domain.generated import RunJobPointerV1
 from pydantic import ValidationError
 
 from .adapter import DeepAgentsRuntime, SegmentOutcome
@@ -167,8 +170,31 @@ class RuntimeWorker:
 
     # ------------------------------------------------------------------ one job
     async def handle(self, job: Job) -> str:
+        job_kind = getattr(job, "queue", "run")
+        with core_telemetry.with_restored_trace_context(
+            job.payload,
+            "worker.handle_job",
+            kind="CONSUMER",
+            tracer_name="aiagent.worker",
+            attributes={"worker.job_kind": job_kind},
+        ) as job_span:
+            try:
+                result = await self._handle_job(job)
+            except BaseException:
+                core_metrics.record_worker_job(job_kind, "error")
+                raise
+            job_span.set_attribute("worker.result", result)
+            core_metrics.record_worker_job(job_kind, result.lower())
+            return result
+
+    async def _handle_job(self, job: Job) -> str:
         try:
-            p = job.pointer()
+            if isinstance(job.payload, dict) and core_telemetry.TRACE_PAYLOAD_KEY in job.payload:
+                p = RunJobPointerV1.model_validate(
+                    {k: v for k, v in job.payload.items() if k != core_telemetry.TRACE_PAYLOAD_KEY}
+                )
+            else:
+                p = job.pointer()
         except ValidationError:
             await asyncio.to_thread(self.queue.nack, job, "POISON_PAYLOAD", retryable=False)
             return "POISON"
@@ -229,7 +255,9 @@ class RuntimeWorker:
                 run_id=claim.run_id,
                 lease_epoch=claim.lease_epoch,
             )
+            core_metrics.record_resource_admission("allow")
         except ResourceExhaustedError as exc:
+            core_metrics.record_resource_admission("deny")
             await asyncio.to_thread(control.release, self.db, claim)
             await asyncio.to_thread(self.queue.nack, job, "RESOURCE_EXHAUSTED", min_delay_s=float(exc.retry_after_s))
             return "RESOURCE_EXHAUSTED"
@@ -260,10 +288,17 @@ class RuntimeWorker:
                     p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
                 )
                 for _ in range(MAX_REBUILDS + 1):
-                    if accepts_on_delta:
-                        seg_out = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
-                    else:
-                        seg_out = await self.runtime.run_segment(claim, profile)
+                    with core_telemetry.start_span(
+                        "worker.run_segment",
+                        kind="INTERNAL",
+                        tracer_name="aiagent.worker",
+                        attributes={"worker.profile": profile},
+                    ) as seg_span:
+                        if accepts_on_delta:
+                            seg_out = await self.runtime.run_segment(claim, profile, on_delta=_on_delta)
+                        else:
+                            seg_out = await self.runtime.run_segment(claim, profile)
+                        seg_span.set_attribute("worker.outcome", seg_out.status)
                     if seg_out.status != "REBUILD":
                         break
                     log(logger, logging.WARNING, "rebuild from HEAD", run=claim.run_id, detail=seg_out.detail)
@@ -949,6 +984,12 @@ async def main_async() -> None:
 
 
 def main() -> None:
+    from aiagent_core.fault_injection import validate_fault_injection_config
+
+    validate_fault_injection_config()
+    from aiagent_core.telemetry import configure_telemetry
+
+    configure_telemetry(service_name="aiagent-worker")
     import sys
 
     if sys.platform == "win32":  # psycopg async needs a selector loop on Windows (development only)

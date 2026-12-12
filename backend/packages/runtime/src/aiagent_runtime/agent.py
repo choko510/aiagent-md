@@ -80,8 +80,9 @@ register_harness_profile(
 
 def fault(point: str) -> None:
     """Fault injection: abrupt process death (like SIGKILL/OOM) at a named point. AIAGENT_FAULT=p1,p2."""
-    if point in os.environ.get("AIAGENT_FAULT", "").split(","):
-        os._exit(137)
+    from aiagent_core.fault_injection import maybe_fault
+
+    maybe_fault(point)
 
 
 class AwaitingApproval(Exception):
@@ -222,7 +223,6 @@ async def context_eligible(rc: RunCtx) -> str | None:
 
 async def maybe_compact_context(rc: RunCtx, *, auto_if_needed: bool = True) -> str | None:
     """Ask Model Gateway to autonomously compact Run HEAD + Memory when policy + threshold apply."""
-    import os
 
     raw_threshold = os.environ.get("AIAGENT_CONTEXT_AUTO_COMPACT_CHARS", "4096")
     try:

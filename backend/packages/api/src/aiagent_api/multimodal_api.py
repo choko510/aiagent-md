@@ -9,11 +9,16 @@ request body.
 import asyncio
 import tempfile
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
+from aiagent_core.capability_gate import (
+    CapabilityDeniedError,
+    evaluate_capability,
+    require_capability,
+)
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_multimodal.blobstore import QuarantineBlobStore, load_key_ring_from_env
 from aiagent_multimodal.contracts import MmiRequestV1, MmiSource
@@ -31,6 +36,11 @@ from fastapi.responses import JSONResponse
 _MAX_JSON = 16 * 1024
 
 
+def _mmi_runtime_probe(eff_profile: str, _env: Mapping[str, str]) -> tuple[bool, str, tuple[str, ...]]:
+    allowed, reason = mmi_availability_decision(profile=eff_profile)
+    return allowed, reason, () if allowed else (reason.lower(),)
+
+
 async def production_gate(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
     """Reject the production MMI surface before any request body is read unless ASR worker RPC is ready.
 
@@ -41,9 +51,13 @@ async def production_gate(request: Request, call_next: Callable[[Request], Await
     """
     path = request.url.path
     if (path == "/v1/multimodal" or path.startswith("/v1/multimodal/")) and path != "/v1/multimodal/capabilities":
-        allowed, reason = mmi_availability_decision(profile="production")
-        if not allowed:
-            return JSONResponse({"detail": {"error": reason}}, status_code=503)
+        decision = evaluate_capability(
+            "multimodal_general",
+            profile="production",
+            runtime_probe=_mmi_runtime_probe,
+        )
+        if not decision.allowed:
+            return JSONResponse({"detail": {"error": decision.reason}}, status_code=503)
     return await call_next(request)
 
 
@@ -74,10 +88,16 @@ def build_router(
         return Path(tempfile.gettempdir()) / "aiagent-mmi-quarantine"
 
     def get_service() -> MultimodalService:
-        allowed, reason = mmi_availability_decision(profile=profile)
-        if not allowed:
+        try:
+            decision = require_capability(
+                "multimodal_general",
+                profile=profile,
+                runtime_probe=_mmi_runtime_probe,
+            )
+        except CapabilityDeniedError as exc:
             # Production stays closed unless isolated ASR worker RPC is configured.
-            raise HTTPException(503, detail={"error": reason})
+            raise HTTPException(exc.http_status, detail={"error": exc.reason}) from None
+        reason = decision.reason
         with lock:
             if "service" not in holder:
                 import os
@@ -162,10 +182,14 @@ def build_router(
     _unsupported_formats = ["html", "doc", "xls", "ppt", "docm", "xlsm", "pptm", "svg", "zip", "rtf"]
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
+    async def capabilities(_p: P) -> JSONResponse:
+        decision = evaluate_capability(
+            "multimodal_general",
+            profile=profile,
+            runtime_probe=_mmi_runtime_probe,
+        )
         if profile == "production":
-            allowed, reason = mmi_availability_decision(profile=profile)
-            if allowed and reason == "OK_ASR_WORKER_ONLY":
+            if decision.allowed and decision.reason == "OK_ASR_WORKER_ONLY":
                 keyring = load_key_ring_from_env(profile=profile)
                 return JSONResponse(
                     {
@@ -178,6 +202,7 @@ def build_router(
                         "ocrVerificationPolicy": "unverified_without_independent_verification",
                         "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
                         "resourceGoverned": resource_governor is not None,
+                        "capabilityGate": decision.to_dict(),
                         "note": "isolated ASR worker RPC (audio/video only)",
                     }
                 )
@@ -192,6 +217,7 @@ def build_router(
                     "ocrVerificationPolicy": "unverified_without_independent_verification",
                     "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
                     "resourceGoverned": resource_governor is not None,
+                    "capabilityGate": decision.to_dict(),
                     "note": "production multimodal admission is disabled until an attested isolated worker exists",
                 }
             )
@@ -218,6 +244,7 @@ def build_router(
                 "ocrVerificationPolicy": "unverified_without_independent_verification",
                 "formulaEvaluationPolicy": "unknown_unless_independently_evaluated",
                 "resourceGoverned": resource_governor is not None,
+                "capabilityGate": decision.to_dict(),
                 "note": service.isolation_note,
             }
         )

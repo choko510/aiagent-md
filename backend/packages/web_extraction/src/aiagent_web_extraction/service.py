@@ -45,7 +45,7 @@ def web_extraction_availability_decision(
 ) -> tuple[bool, str]:
     """Fail-closed availability policy: default-off and production hard-off until VM isolation is attested."""
     del isolated_attested  # bare env self-assertion must never unlock production
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     if enabled is None:
         enabled = os.environ.get("AIAGENT_WEB_EXTRACTION_ENABLED", "0").strip().lower() in _TRUTHY
     if not enabled:
@@ -115,7 +115,7 @@ class WebArtifactKeyRing:
 
 def load_web_artifact_key_ring(*, profile: str | None = None) -> WebArtifactKeyRing | None:
     """Load optional WEX encryption keyring from *_FILE (or inline env in non-production)."""
-    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "development")).strip().lower()
+    eff_profile = (profile if profile is not None else os.environ.get("AIAGENT_PROFILE", "production")).strip().lower()
     keys_file = os.environ.get("AIAGENT_WEB_EXTRACTION_KEYS_FILE")
     if keys_file:
         return WebArtifactKeyRing.from_file(keys_file)

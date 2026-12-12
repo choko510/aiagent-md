@@ -10,9 +10,14 @@ import asyncio
 import base64
 import json
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Annotated, Any
 
+from aiagent_core.capability_gate import (
+    CapabilityDeniedError,
+    evaluate_capability,
+    require_capability,
+)
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_web_extraction import PARSER_NAME, PARSER_VERSION
 from aiagent_web_extraction.adapters import to_evidence_records, to_observation_records
@@ -36,6 +41,11 @@ from fastapi.responses import JSONResponse
 _MAX_JSON_BODY = 5 * 1024 * 1024  # allow up to 4 MiB HTML + JSON envelope overhead
 
 
+def _web_extraction_runtime_probe(eff_profile: str, _env: Mapping[str, str]) -> tuple[bool, str, tuple[str, ...]]:
+    allowed, reason = web_extraction_availability_decision(profile=eff_profile)
+    return allowed, reason, () if allowed else (reason.lower(),)
+
+
 def build_extraction_router(
     auth_scope: Callable[..., Any],
     *,
@@ -51,9 +61,14 @@ def build_extraction_router(
         holder["service"] = service
 
     def _service() -> WebExtractionService:
-        allowed, reason = web_extraction_availability_decision(profile=profile)
-        if not allowed:
-            raise HTTPException(503, detail={"error": reason})
+        try:
+            require_capability(
+                "web_extraction",
+                profile=profile,
+                runtime_probe=_web_extraction_runtime_probe,
+            )
+        except CapabilityDeniedError as exc:
+            raise HTTPException(exc.http_status, detail={"error": exc.reason}) from None
         with lock:
             if "service" not in holder:
                 if get_db is not None:
@@ -152,8 +167,14 @@ def build_extraction_router(
         }
 
     @router.get("/capabilities")
-    async def capabilities() -> JSONResponse:
-        allowed, reason = web_extraction_availability_decision(profile=profile)
+    async def capabilities(_p: P) -> JSONResponse:
+        decision = evaluate_capability(
+            "web_extraction",
+            profile=profile,
+            runtime_probe=_web_extraction_runtime_probe,
+        )
+        allowed = decision.allowed
+        reason = decision.reason
         svc = holder.get("service")
         isolation = (
             svc.worker.isolation_label
@@ -164,6 +185,7 @@ def build_extraction_router(
             {
                 "enabled": allowed,
                 "reason": reason,
+                "capabilityGate": decision.to_dict(),
                 "profile": profile,
                 "isolation": isolation,
                 "parserName": PARSER_NAME,
