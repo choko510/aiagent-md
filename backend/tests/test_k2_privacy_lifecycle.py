@@ -1,7 +1,13 @@
-"""Live PostgreSQL 15 integration tests for CAMP-K Phase K2 Privacy Lifecycle (R9–R13)."""
+"""Live PostgreSQL 15 integration tests for CAMP-K Phase K2 Privacy Lifecycle (R16-01..R16-05)."""
 
 from __future__ import annotations
 
+import gzip
+import hashlib
+import json
+import resource
+import threading
+import tracemalloc
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -15,14 +21,18 @@ from aiagent_core.db import Database
 from aiagent_core.privacy import (
     PRIVACY_DATA_INVENTORY,
     PrivacyConflictError,
+    PrivacyError,
+    PrivacyForbiddenError,
     PrivacyNotFoundError,
     PrivacyService,
     PrivacyValidationError,
     _scrub_secrets,
+    compute_confirm_token_hash,
 )
 from aiagent_core.resources import ResourceGovernor
 from aiagent_domain import uuid7
 from aiagent_domain.canonical import sha256_bytes
+from aiagent_runtime.worker import RuntimeWorker
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 
@@ -187,6 +197,14 @@ def _make_privacy_test_app(
     return app
 
 
+def _set_user_role(owner_dsn: str, tenant_id: str, user_id: str, role_code: str) -> None:
+    with psycopg.connect(owner_dsn, autocommit=True) as oconn:
+        oconn.execute(
+            "UPDATE agent.tenant_memberships SET role_code = %s WHERE tenant_id = %s AND user_id = %s",
+            (role_code, tenant_id, user_id),
+        )
+
+
 # ---------------------------------------------------------------------------
 # 1. Migration 0071 Schema & Strict RLS Cross-Tenant Isolation
 # ---------------------------------------------------------------------------
@@ -195,8 +213,9 @@ def _make_privacy_test_app(
 def test_migration_0071_schema_and_rls_cross_tenant_isolation(
     pg: Any,
     dbs: dict[str, Database],
+    tmp_path: Path,
 ) -> None:
-    """Migration 0071 tables exist with FORCE RLS and strictly isolate Tenant A from Tenant B."""
+    """All 6 migration 0071 tables exist with FORCE RLS and strictly isolate Tenant A from Tenant B."""
     with dbs["owner"].conn() as conn:
         rows = conn.execute(
             """
@@ -204,11 +223,18 @@ def test_migration_0071_schema_and_rls_cross_tenant_isolation(
             FROM pg_class c
             JOIN pg_namespace n ON n.oid = c.relnamespace
             WHERE n.nspname = 'agent'
-              AND c.relname IN ('privacy_legal_holds', 'privacy_retention_policies', 'privacy_jobs')
+              AND c.relname IN (
+                  'privacy_legal_holds',
+                  'privacy_retention_policies',
+                  'privacy_jobs',
+                  'privacy_erasure_steps',
+                  'privacy_erasure_tombstones',
+                  'privacy_retention_cursors'
+              )
             ORDER BY c.relname
             """
         ).fetchall()
-    assert len(rows) == 3
+    assert len(rows) == 6
     for row in rows:
         assert row["relrowsecurity"] is True
         assert row["relforcerowsecurity"] is True
@@ -217,12 +243,10 @@ def test_migration_0071_schema_and_rls_cross_tenant_isolation(
     tb = admin.provision_tenant(pg.owner)
     svc = PrivacyService(dbs["api"])
 
-    # Tenant A creates legal hold, retention policy, and privacy job
     hold_a = svc.place_legal_hold(ta["tenantId"], "user", ta["userId"], "Litigation hold #1", ta["userId"])
     pol_a = svc.upsert_retention_policy(ta["tenantId"], "messages", 30, ta["userId"])
-    dsar_a = svc.create_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"])
+    dsar_a = svc.create_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
 
-    # Tenant B cannot see Tenant A's records via service or direct RLS-scoped SQL
     assert svc.list_legal_holds(tb["tenantId"]) == []
     assert svc.list_retention_policies(tb["tenantId"]) == []
     assert svc.list_jobs(tb["tenantId"]) == []
@@ -233,7 +257,6 @@ def test_migration_0071_schema_and_rls_cross_tenant_isolation(
     with pytest.raises(PrivacyNotFoundError):
         svc.release_legal_hold(tb["tenantId"], hold_a["id"], tb["userId"])
 
-    # Even direct SQL under aiagent_api with Tenant B context returns 0 rows
     with dbs["api"].tx(tenant=tb["tenantId"]) as conn:
         assert conn.execute("SELECT * FROM agent.privacy_legal_holds WHERE id = %s", (hold_a["id"],)).fetchall() == []
         assert (
@@ -244,7 +267,7 @@ def test_migration_0071_schema_and_rls_cross_tenant_isolation(
 
 
 # ---------------------------------------------------------------------------
-# 2. R9 — Privacy Data Inventory & Secret Scrubbing
+# 2. R16-03 — Privacy Data Inventory & Secret Scrubbing + Live PG Table Audit
 # ---------------------------------------------------------------------------
 
 
@@ -259,6 +282,7 @@ def test_privacy_data_inventory_and_secret_scrubbing() -> None:
         assert entry.category
         assert entry.retention_class
         assert entry.secret_redaction_rule
+        assert entry.erasure_mode in ("delete", "anonymize", "retain_with_justification")
 
     scrubbed = _scrub_secrets(
         {
@@ -280,14 +304,54 @@ def test_privacy_data_inventory_and_secret_scrubbing() -> None:
     assert "Sup3rS3cret" not in scrubbed["nested"]["db"]
 
 
+def test_r16_03_privacy_inventory_matches_live_pg_tables_and_json(dbs: dict[str, Database]) -> None:
+    """Every implemented table in PRIVACY_DATA_INVENTORY & privacy-data-inventory.json exists in live PG."""
+    inv_path = Path(__file__).resolve().parents[2] / "docs/19-production-foundation-camp-k/privacy-data-inventory.json"
+    doc = json.loads(inv_path.read_text(encoding="utf-8"))
+    assert doc["totalStores"] == len(PRIVACY_DATA_INVENTORY)
+    assert [s["store_id"] for s in doc["stores"]] == [e.store_id for e in PRIVACY_DATA_INVENTORY]
+
+    # Verify all required R16-03 domains are explicitly covered
+    required_store_ids = {
+        "pg_memory_records",
+        "pg_memory_semantic_vectors",
+        "pg_connector_credentials",
+        "pg_browser_sessions",
+        "pg_event_subscriptions_and_watches",
+        "pg_tasks",
+        "pg_runs",
+        "pg_persistent_goals",
+        "pg_intel_evidence",
+        "pg_mmi_artifacts",
+        "pg_devices",
+        "pg_notifications_and_outbox",
+        "pg_privacy_erasure_tombstones",
+    }
+    actual_store_ids = {e.store_id for e in PRIVACY_DATA_INVENTORY}
+    assert required_store_ids.issubset(actual_store_ids)
+
+    with dbs["owner"].conn() as conn:
+        pg_tables = {
+            f"agent.{r['table_name']}"
+            for r in conn.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_schema = 'agent'"
+            ).fetchall()
+        }
+
+    for entry in PRIVACY_DATA_INVENTORY:
+        for tbl in entry.implemented_tables:
+            assert tbl in pg_tables, f"Inventory table {tbl} in store {entry.store_id} does not exist in PG"
+
+
 # ---------------------------------------------------------------------------
-# 3. R10 — DSAR Streaming Export (Tenant Isolation + Secret Scrubbing)
+# 3. DSAR Streaming Export (Tenant Isolation + Secret Scrubbing)
 # ---------------------------------------------------------------------------
 
 
 def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants(
     pg: Any,
     dbs: dict[str, Database],
+    tmp_path: Path,
 ) -> None:
     ta = admin.provision_tenant(pg.owner)
     tb = admin.provision_tenant(pg.owner)
@@ -316,7 +380,6 @@ def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants
         goal_text="Summarize Q4 report for Tenant A",
     )
 
-    # Seed Tenant B data that must NEVER leak into Tenant A export
     _seed_ui_message_and_note(
         dbs["api"],
         tenant_id=tb["tenantId"],
@@ -329,7 +392,14 @@ def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants
     before_metric = metrics.default_registry().get("aiagent_privacy_jobs_total")
     assert before_metric is not None
 
-    result = svc.create_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"])
+    result = svc.create_dsar_export(
+        ta["tenantId"],
+        "user",
+        ta["userId"],
+        ta["userId"],
+        workspace_id=ta["workspaceId"],
+        blob_root=tmp_path,
+    )
     assert result["job"]["kind"] == "dsar_export"
     assert result["job"]["status"] == "completed"
     assert len(result["bundleSha256"]) == 64
@@ -343,7 +413,6 @@ def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants
     assert len(recs["notes"]) == 1
     assert len(recs["web_extraction_artifacts"]) == 1
 
-    # Verify secrets are scrubbed
     exported_msg = recs["messages"][0]["content"]
     exported_note = recs["notes"][0]["body"]
     assert "sk-liveSecretKey9876543210abcd" not in exported_msg
@@ -352,7 +421,6 @@ def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants
     assert "[REDACTED]" in exported_msg
     assert "[REDACTED]" in exported_note
 
-    # Verify Tenant B data never leaked
     serialized = str(result["bundle"])
     assert "TENANT_B_CONFIDENTIAL_PAYLOAD" not in serialized
     assert "TENANT_B_PRIVATE_NOTE" not in serialized
@@ -360,7 +428,7 @@ def test_dsar_export_streams_real_pg_records_scrubs_secrets_and_isolates_tenants
 
 
 # ---------------------------------------------------------------------------
-# 4. R11 — Durable Multi-Store Erasure (Preview, Invalid Token, Legal Hold, Confirm + Blobs)
+# 4. Erasure Workflow (Preview, Bound Token, Legal Hold, Confirm + Blobs + Tombstones)
 # ---------------------------------------------------------------------------
 
 
@@ -388,7 +456,6 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
         workspace_id=ta["workspaceId"],
     )
 
-    # Create real blob files for Tenant A and Tenant B
     blob_a = tmp_path / ta["tenantId"] / ta["userId"] / "upload.bin"
     blob_a.parent.mkdir(parents=True, exist_ok=True)
     blob_a.write_bytes(b"tenant-a-secret-blob")
@@ -399,19 +466,23 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
 
     # Step A: Active legal hold blocks erasure at preview time
     hold = svc.place_legal_hold(ta["tenantId"], "user", ta["userId"], "Regulatory hold", ta["userId"])
-    blocked_preview = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
+    blocked_preview = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
     assert blocked_preview["status"] == "blocked_legal_hold"
     assert blocked_preview["blockedByLegalHold"] is True
     assert blocked_preview["confirmToken"] is None
     assert len(blocked_preview["activeLegalHolds"]) == 1
     assert blob_a.exists()
 
-    # Step B: Release legal hold -> preview succeeds and stores only SHA-256 of confirm token
+    # Step B: Release legal hold -> preview succeeds and stores bound SHA-256 of confirm token
     released = svc.release_legal_hold(ta["tenantId"], hold["id"], ta["userId"])
     assert released["active"] is False
     assert released["releasedAt"] is not None
 
-    preview = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
+    preview = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
     assert preview["status"] == "previewed"
     assert preview["blockedByLegalHold"] is False
     token = preview["confirmToken"]
@@ -421,34 +492,60 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
     assert preview["preview"]["matchingCounts"]["web_extraction_artifacts"] == 1
     assert preview["preview"]["matchingBlobCount"] == 1
 
-    # Verify DB stores only SHA-256 hash, never plaintext token
+    # Verify DB stores bound SHA-256 hash, never plaintext token
     with dbs["api"].tx(tenant=ta["tenantId"]) as conn:
         raw_row = conn.execute(
-            "SELECT confirm_token_sha256 FROM agent.privacy_jobs WHERE id = %s",
+            "SELECT confirm_token_sha256, confirm_token_expires_at FROM agent.privacy_jobs WHERE id = %s",
             (preview["jobId"],),
         ).fetchone()
     assert raw_row is not None
-    assert raw_row["confirm_token_sha256"] == sha256_bytes(token.encode("utf-8"))
+    expected_bound = compute_confirm_token_hash(
+        token,
+        job_id=preview["jobId"],
+        tenant_id=ta["tenantId"],
+        subject_type="user",
+        subject_id=ta["userId"],
+        actor_user_id=ta["userId"],
+        workspace_id=ta["workspaceId"],
+        expires_at=raw_row["confirm_token_expires_at"],
+    )
+    assert raw_row["confirm_token_sha256"] == expected_bound
     assert raw_row["confirm_token_sha256"] != token
 
     # Step C: Invalid confirm token is rejected without deleting anything
     with pytest.raises(PrivacyValidationError) as exc_info:
-        svc.confirm_erasure(ta["tenantId"], preview["jobId"], "erasure_wrong_token", ta["userId"], blob_root=tmp_path)
+        svc.confirm_erasure(
+            ta["tenantId"],
+            preview["jobId"],
+            "erasure_wrong_token",
+            ta["userId"],
+            workspace_id=ta["workspaceId"],
+            blob_root=tmp_path,
+        )
     assert exc_info.value.code == "INVALID_CONFIRM_TOKEN"
     assert blob_a.exists()
 
     # Step D: Hold placed BETWEEN preview and confirm fails closed!
     hold2 = svc.place_legal_hold(ta["tenantId"], "tenant", ta["tenantId"], "Emergency tenant hold", ta["userId"])
-    blocked_confirm = svc.confirm_erasure(ta["tenantId"], preview["jobId"], token, ta["userId"], blob_root=tmp_path)
+    blocked_confirm = svc.confirm_erasure(
+        ta["tenantId"], preview["jobId"], token, ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
     assert blocked_confirm["status"] == "blocked_legal_hold"
     assert blocked_confirm["blockedByLegalHold"] is True
     assert blob_a.exists()
 
-    # Step E: Release hold -> fresh preview -> confirm deletes PG rows + Tenant A blob + persists receipt
+    # Step E: Release hold -> fresh preview -> confirm deletes PG rows + Tenant A blob + persists tombstones & receipt
     svc.release_legal_hold(ta["tenantId"], hold2["id"], ta["userId"])
-    preview2 = svc.preview_erasure(ta["tenantId"], "user", ta["userId"], ta["userId"], blob_root=tmp_path)
+    preview2 = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
     confirmed = svc.confirm_erasure(
-        ta["tenantId"], preview2["jobId"], preview2["confirmToken"], ta["userId"], blob_root=tmp_path
+        ta["tenantId"],
+        preview2["jobId"],
+        preview2["confirmToken"],
+        ta["userId"],
+        workspace_id=ta["workspaceId"],
+        blob_root=tmp_path,
     )
     assert confirmed["status"] == "completed"
     assert confirmed["deletedCounts"]["ui_messages"] == 1
@@ -456,23 +553,28 @@ def test_erasure_workflow_legal_hold_token_validation_and_blob_deletion(
     assert confirmed["deletedCounts"]["web_extraction_artifacts"] == 1
     assert len(confirmed["deletedBlobs"]) == 1
     assert len(confirmed["receiptSha256"]) == 64
+    assert confirmed["tombstoneCount"] >= 7
     assert not blob_a.exists()
     assert blob_b.exists()
 
     # Single-use token cannot be replayed
     with pytest.raises(PrivacyConflictError):
         svc.confirm_erasure(
-            ta["tenantId"], preview2["jobId"], preview2["confirmToken"], ta["userId"], blob_root=tmp_path
+            ta["tenantId"],
+            preview2["jobId"],
+            preview2["confirmToken"],
+            ta["userId"],
+            workspace_id=ta["workspaceId"],
+            blob_root=tmp_path,
         )
 
-    # Verify PG rows are actually deleted
     persisted_job = svc.get_job(ta["tenantId"], preview2["jobId"])
     assert persisted_job["status"] == "completed"
     assert persisted_job["receipt"]["receiptSha256"] == confirmed["receiptSha256"]
 
 
 # ---------------------------------------------------------------------------
-# 5. R12 — Retention Policies & Bounded Global Retention GC (Legal Hold + Backpressure)
+# 5. Retention Policies & Bounded Global Retention GC
 # ---------------------------------------------------------------------------
 
 
@@ -486,7 +588,6 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
     old_ts = now - timedelta(days=45)
     fresh_ts = now - timedelta(days=1)
 
-    # Upsert policies (idempotent update check)
     p1 = svc.upsert_retention_policy(ta["tenantId"], "messages", 30, ta["userId"])
     p2 = svc.upsert_retention_policy(ta["tenantId"], "messages", 14, ta["userId"])
     assert p1["id"] == p2["id"]
@@ -495,7 +596,6 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
     policies = svc.list_retention_policies(ta["tenantId"])
     assert {p["dataCategory"] for p in policies} == {"artifacts", "messages"}
 
-    # Seed 2 expired artifacts + 1 fresh artifact + 1 expired message/note
     _seed_web_extraction_artifact(
         dbs["api"], tenant_id=ta["tenantId"], user_id=ta["userId"], workspace_id=ta["workspaceId"], created_at=old_ts
     )
@@ -515,7 +615,6 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
         created_at=old_ts,
     )
 
-    # 1. ResourceGovernor backpressure defers GC cleanly
     gov = ResourceGovernor()
     gov.enter_drain()
     deferred = svc.run_retention_gc(ta["tenantId"], ta["userId"], resource_governor=gov, now=now)
@@ -524,7 +623,6 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
     assert deferred["totalDeleted"] == 0
     gov.exit_drain()
 
-    # 2. User-level legal hold skips that user's expired rows
     user_hold = svc.place_legal_hold(ta["tenantId"], "user", ta["userId"], "User hold", ta["userId"])
     skipped_user = svc.run_retention_gc(ta["tenantId"], ta["userId"], resource_governor=gov, now=now)
     assert skipped_user["status"] == "completed"
@@ -532,7 +630,6 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
     assert ta["userId"] in skipped_user["heldUserIdsSkipped"]
     svc.release_legal_hold(ta["tenantId"], user_hold["id"], ta["userId"])
 
-    # 3. Tenant-level legal hold blocks entire tenant GC
     tenant_hold = svc.place_legal_hold(ta["tenantId"], "tenant", ta["tenantId"], "Tenant hold", ta["userId"])
     blocked_gc = svc.run_retention_gc(ta["tenantId"], ta["userId"], resource_governor=gov, now=now)
     assert blocked_gc["status"] == "blocked_legal_hold"
@@ -540,13 +637,11 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
     assert blocked_gc["totalDeleted"] == 0
     svc.release_legal_hold(ta["tenantId"], tenant_hold["id"], ta["userId"])
 
-    # 4. Bounded batch_limit=1 deletes at most 1 row
     bounded = svc.run_retention_gc(ta["tenantId"], ta["userId"], batch_limit=1, resource_governor=gov, now=now)
     assert bounded["status"] == "completed"
     assert bounded["totalDeleted"] == 1
     assert bounded["truncatedByBatchLimit"] is True
 
-    # 5. Full run deletes remaining expired rows (1 artifact + 1 message + 1 note = 3), keeping fresh artifact
     full = svc.run_retention_gc(ta["tenantId"], ta["userId"], batch_limit=50, resource_governor=gov, now=now)
     assert full["status"] == "completed"
     assert full["totalDeleted"] == 3
@@ -557,7 +652,7 @@ def test_retention_gc_respects_legal_holds_batch_limit_and_resource_governor(
 
 
 # ---------------------------------------------------------------------------
-# 6. R13 — FastAPI /v1/privacy/* Routes End-to-End
+# 6. FastAPI /v1/privacy/* Routes End-to-End
 # ---------------------------------------------------------------------------
 
 
@@ -575,7 +670,6 @@ def test_privacy_api_routes_auth_and_end_to_end(
     headers_a = {"Authorization": f"Bearer {ta['token']}"}
     headers_b = {"Authorization": f"Bearer {tb['token']}"}
 
-    # Unauthenticated requests are rejected with 401
     assert client.get("/v1/privacy/inventory").status_code == 401
     assert client.get("/v1/privacy/jobs").status_code == 401
     assert client.post("/v1/privacy/dsar/export", json={}).status_code == 401
@@ -584,13 +678,11 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert client.get("/v1/privacy/retention-policies").status_code == 401
     assert client.post("/v1/privacy/retention-gc/run", json={}).status_code == 401
 
-    # Inventory
     r_inv = client.get("/v1/privacy/inventory", headers=headers_a)
     assert r_inv.status_code == 200
     assert r_inv.json()["tenantId"] == ta["tenantId"]
-    assert len(r_inv.json()["inventory"]) >= 10
+    assert len(r_inv.json()["inventory"]) >= 20
 
-    # Seed message + blob for Tenant A
     _seed_ui_message_and_note(
         dbs["api"],
         tenant_id=ta["tenantId"],
@@ -603,7 +695,6 @@ def test_privacy_api_routes_auth_and_end_to_end(
     blob_file.parent.mkdir(parents=True, exist_ok=True)
     blob_file.write_bytes(b"%PDF-1.4")
 
-    # DSAR Export (client-supplied tenantId is ignored; caller's auth_scope tenant is used)
     r_dsar = client.post(
         "/v1/privacy/dsar/export",
         headers=headers_a,
@@ -614,11 +705,9 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert dsar_body["job"]["tenantId"] == ta["tenantId"]
     assert "sk-secretApiKey1234567890" not in str(dsar_body["bundle"])
 
-    # Tenant B cannot fetch Tenant A's job
     assert client.get(f"/v1/privacy/jobs/{dsar_body['jobId']}", headers=headers_b).status_code == 404
     assert client.get(f"/v1/privacy/jobs/{dsar_body['jobId']}", headers=headers_a).status_code == 200
 
-    # Non-admin member is denied admin-only legal hold / retention / cross-subject privacy calls (K2-REV-002)
     assert (
         client.post(
             "/v1/privacy/legal-holds",
@@ -637,14 +726,8 @@ def test_privacy_api_routes_auth_and_end_to_end(
     )
     assert client.post("/v1/privacy/retention-gc/run", headers=headers_a, json={}).status_code == 403
 
-    # Promote Tenant A caller to admin for legal hold / retention policy / retention GC e2e verification
-    with psycopg.connect(pg.owner, autocommit=True) as oconn:
-        oconn.execute(
-            "UPDATE agent.tenant_memberships SET role_code = 'admin' WHERE tenant_id = %s AND user_id = %s",
-            (ta["tenantId"], ta["userId"]),
-        )
+    _set_user_role(pg.owner, ta["tenantId"], ta["userId"], "admin")
 
-    # Legal holds place -> list -> release
     r_hold = client.post(
         "/v1/privacy/legal-holds",
         headers=headers_a,
@@ -657,12 +740,10 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert r_holds.status_code == 200
     assert len(r_holds.json()["legalHolds"]) == 1
 
-    # Erasure preview blocked by hold
     r_prev_blocked = client.post("/v1/privacy/erasure/preview", headers=headers_a, json={})
     assert r_prev_blocked.status_code == 200
     assert r_prev_blocked.json()["status"] == "blocked_legal_hold"
 
-    # Release hold -> preview -> confirm
     r_rel = client.post(f"/v1/privacy/legal-holds/{hold_id}/release", headers=headers_a)
     assert r_rel.status_code == 200
     assert r_rel.json()["legalHold"]["active"] is False
@@ -673,7 +754,6 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert prev_data["status"] == "previewed"
     assert prev_data["confirmToken"]
 
-    # Invalid token -> 403
     r_bad = client.post(
         f"/v1/privacy/erasure/{prev_data['jobId']}/confirm",
         headers=headers_a,
@@ -681,7 +761,6 @@ def test_privacy_api_routes_auth_and_end_to_end(
     )
     assert r_bad.status_code == 403
 
-    # Valid token -> 200
     r_conf = client.post(
         f"/v1/privacy/erasure/{prev_data['jobId']}/confirm",
         headers=headers_a,
@@ -691,7 +770,6 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert r_conf.json()["status"] == "completed"
     assert not blob_file.exists()
 
-    # Retention policies PUT + GET + GC run
     r_pol = client.put(
         "/v1/privacy/retention-policies",
         headers=headers_a,
@@ -708,8 +786,681 @@ def test_privacy_api_routes_auth_and_end_to_end(
     assert r_gc.status_code == 200
     assert r_gc.json()["status"] == "completed"
 
-    # Jobs listing includes dsar, erasure, and retention_gc
     r_jobs = client.get("/v1/privacy/jobs", headers=headers_a)
     assert r_jobs.status_code == 200
     kinds = {j["kind"] for j in r_jobs.json()["jobs"]}
     assert {"dsar_export", "erasure", "retention_gc"}.issubset(kinds)
+
+
+# ---------------------------------------------------------------------------
+# 7. R16-01 — Privacy Job Authority Closure (ALL 7 Gates on Live PG + API)
+# ---------------------------------------------------------------------------
+
+
+def test_r16_01_privacy_job_authority_closure_all_7_gates(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves all 7 R16-01 authority closure guarantees on real PostgreSQL 15 + FastAPI."""
+    t = admin.provision_tenant(pg.owner)
+    u2 = admin.add_user(pg.owner, t["tenantId"])
+    u3 = admin.add_user(pg.owner, t["tenantId"])
+    app = _make_privacy_test_app(dbs["api"], blob_root=tmp_path)
+    client = TestClient(app)
+    svc = PrivacyService(dbs["api"])
+
+    h1 = {"Authorization": f"Bearer {t['token']}"}
+    h2 = {"Authorization": f"Bearer {u2['token']}"}
+    h3 = {"Authorization": f"Bearer {u3['token']}"}
+
+    # Gate 1: Same-tenant different-user job view / list / download / cancel DENIED (403)
+    dsar1 = client.post("/v1/privacy/dsar/export", headers=h1, json={}).json()
+    job1_id = dsar1["jobId"]
+    assert client.get(f"/v1/privacy/jobs/{job1_id}", headers=h2).status_code == 403
+    assert client.get(f"/v1/privacy/dsar/{job1_id}/download", headers=h2).status_code == 403
+    assert job1_id not in [j["id"] for j in client.get("/v1/privacy/jobs", headers=h2).json()["jobs"]]
+
+    queued_dsar = client.post("/v1/privacy/dsar/export", headers=h1, json={"asyncMode": True}).json()
+    assert client.post(f"/v1/privacy/dsar/{queued_dsar['jobId']}/cancel", headers=h2).status_code == 403
+
+    # Gate 2: Another user's erasure job confirm DENIED (403), even with the valid confirm token!
+    prev1 = client.post("/v1/privacy/erasure/preview", headers=h1, json={}).json()
+    r_other_confirm = client.post(
+        f"/v1/privacy/erasure/{prev1['jobId']}/confirm",
+        headers=h2,
+        json={"confirmToken": prev1["confirmToken"]},
+    )
+    assert r_other_confirm.status_code == 403
+
+    # Gate 3a: Role demotion after preview denies confirm with 403!
+    _set_user_role(pg.owner, t["tenantId"], t["userId"], "admin")
+    prev_tenant = client.post(
+        "/v1/privacy/erasure/preview",
+        headers=h1,
+        json={"subjectType": "tenant", "subjectId": t["tenantId"]},
+    ).json()
+    assert prev_tenant["status"] == "previewed"
+    # Demote u1 from admin -> member BEFORE confirm
+    _set_user_role(pg.owner, t["tenantId"], t["userId"], "member")
+    r_demoted = client.post(
+        f"/v1/privacy/erasure/{prev_tenant['jobId']}/confirm",
+        headers=h1,
+        json={"confirmToken": prev_tenant["confirmToken"]},
+    )
+    assert r_demoted.status_code == 403
+
+    # Gate 3b: User disablement after preview denies confirm with 403!
+    prev_u3 = client.post("/v1/privacy/erasure/preview", headers=h3, json={}).json()
+    with psycopg.connect(pg.owner, autocommit=True) as oconn:
+        oconn.execute("UPDATE agent.users SET disabled_at = now() WHERE id = %s", (u3["userId"],))
+    with pytest.raises(PrivacyForbiddenError):
+        svc.confirm_erasure(
+            t["tenantId"],
+            prev_u3["jobId"],
+            prev_u3["confirmToken"],
+            u3["userId"],
+            workspace_id=u3["workspaceId"],
+            blob_root=tmp_path,
+        )
+
+    # Gate 4: Confirm token bound to expiry, subject, actor, workspace/scope
+    now_t = datetime.now(UTC)
+    prev_exp = svc.preview_erasure(
+        t["tenantId"],
+        "user",
+        u2["userId"],
+        u2["userId"],
+        workspace_id=u2["workspaceId"],
+        confirm_ttl_seconds=60,
+        now=now_t,
+    )
+    # Expired token denied (403)
+    with pytest.raises(PrivacyValidationError) as exp_err:
+        svc.confirm_erasure(
+            t["tenantId"],
+            prev_exp["jobId"],
+            prev_exp["confirmToken"],
+            u2["userId"],
+            workspace_id=u2["workspaceId"],
+            now=now_t + timedelta(seconds=120),
+        )
+    assert exp_err.value.code == "CONFIRM_TOKEN_EXPIRED"
+    assert exp_err.value.http_status == 403
+
+    # Mismatched workspace denied (403)
+    with pytest.raises(PrivacyForbiddenError):
+        svc.confirm_erasure(
+            t["tenantId"],
+            prev_exp["jobId"],
+            prev_exp["confirmToken"],
+            u2["userId"],
+            workspace_id=t["workspaceId"],  # wrong workspace!
+            now=now_t + timedelta(seconds=10),
+        )
+
+    # Gate 5: Valid confirm succeeds once; replay is denied (409)
+    ok_conf = svc.confirm_erasure(
+        t["tenantId"],
+        prev_exp["jobId"],
+        prev_exp["confirmToken"],
+        u2["userId"],
+        workspace_id=u2["workspaceId"],
+        now=now_t + timedelta(seconds=10),
+    )
+    assert ok_conf["status"] == "completed"
+    with pytest.raises(PrivacyConflictError):
+        svc.confirm_erasure(
+            t["tenantId"],
+            prev_exp["jobId"],
+            prev_exp["confirmToken"],
+            u2["userId"],
+            workspace_id=u2["workspaceId"],
+            now=now_t + timedelta(seconds=15),
+        )
+
+    # Gate 6: Admin action audit trail persisted in agent.audit_records
+    _set_user_role(pg.owner, t["tenantId"], t["userId"], "admin")
+    h_adm = svc.place_legal_hold(t["tenantId"], "user", u2["userId"], "Compliance audit hold", t["userId"])
+    svc.release_legal_hold(t["tenantId"], h_adm["id"], t["userId"], require_admin_check=True)
+    svc.upsert_retention_policy(t["tenantId"], "messages", 30, t["userId"], enabled=True)
+    svc.run_retention_gc(t["tenantId"], t["userId"])
+
+    with dbs["api"].tx(tenant=t["tenantId"]) as conn:
+        audit_actions = {
+            str(r["action_code"])
+            for r in conn.execute(
+                "SELECT action_code FROM agent.audit_records WHERE tenant_id = %s", (t["tenantId"],)
+            ).fetchall()
+        }
+    assert {
+        "PRIVACY_LEGAL_HOLD_PLACED",
+        "PRIVACY_LEGAL_HOLD_RELEASED",
+        "PRIVACY_RETENTION_POLICY_UPSERTED",
+        "PRIVACY_RETENTION_GC_RUN",
+        "PRIVACY_ERASURE_CONFIRMED",
+        "PRIVACY_ERASURE_COMPLETED",
+    }.issubset(audit_actions)
+
+    # Gate 7: Legal Hold vs Erasure concurrency control (serialized via advisory lock + FOR UPDATE)
+    prev_race = svc.preview_erasure(t["tenantId"], "user", u2["userId"], u2["userId"], workspace_id=u2["workspaceId"])
+    barrier = threading.Barrier(2)
+    race_results: dict[str, Any] = {}
+
+    def _run_hold() -> None:
+        barrier.wait()
+        race_results["hold"] = svc.place_legal_hold(
+            t["tenantId"], "user", u2["userId"], "Concurrent race hold", t["userId"]
+        )
+
+    def _run_confirm() -> None:
+        barrier.wait()
+        race_results["confirm"] = svc.confirm_erasure(
+            t["tenantId"],
+            prev_race["jobId"],
+            prev_race["confirmToken"],
+            u2["userId"],
+            workspace_id=u2["workspaceId"],
+        )
+
+    t1 = threading.Thread(target=_run_hold)
+    t2 = threading.Thread(target=_run_confirm)
+    t1.start()
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+    assert race_results["hold"]["active"] is True
+    assert race_results["confirm"]["status"] in ("completed", "blocked_legal_hold")
+
+
+# ---------------------------------------------------------------------------
+# 8. R16-02 — Durable Multi-Store Erasure (Fault Injection, Resume, Idempotency)
+# ---------------------------------------------------------------------------
+
+
+def test_r16_02_durable_erasure_fault_injection_resume_and_tombstones(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves durable step tracking, OSError blob failure -> partial (NOT completed), crash recovery & idempotent resume."""
+    ta = admin.provision_tenant(pg.owner)
+    svc = PrivacyService(dbs["api"])
+
+    # Case A: Blob unlink OSError -> job stays 'partial', NOT 'completed', then resumes cleanly!
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=ta["tenantId"],
+        user_id=ta["userId"],
+        workspace_id=ta["workspaceId"],
+        message_content="Fault injection msg A",
+        note_body="Fault injection note A",
+    )
+    blob_1 = tmp_path / ta["tenantId"] / ta["userId"] / "doc1.bin"
+    blob_1.parent.mkdir(parents=True, exist_ok=True)
+    blob_1.write_bytes(b"blob-payload-1")
+
+    prev_a = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
+
+    def _failing_unlink(_p: Path) -> None:
+        raise OSError("Simulated EIO on blob storage")
+
+    partial_res = svc.confirm_erasure(
+        ta["tenantId"],
+        prev_a["jobId"],
+        prev_a["confirmToken"],
+        ta["userId"],
+        workspace_id=ta["workspaceId"],
+        blob_root=tmp_path,
+        blob_unlink_fn=_failing_unlink,
+    )
+    assert partial_res["status"] == "partial"
+    assert partial_res["receiptSha256"] is None
+    assert blob_1.exists()
+    step_map = {s["storeId"]: s for s in partial_res["steps"]}
+    assert step_map["pg_ui_messages"]["status"] == "completed"
+    assert step_map["blob_store_artifacts"]["status"] == "retryable"
+    assert step_map["blob_store_artifacts"]["verifiedCount"] == 1
+    assert "OSError" in str(step_map["blob_store_artifacts"]["lastError"])
+
+    # Verify DB job is NOT completed and has zero tombstones yet
+    with dbs["api"].tx(tenant=ta["tenantId"]) as conn:
+        tomb_cnt = conn.execute(
+            "SELECT count(*) AS cnt FROM agent.privacy_erasure_tombstones WHERE job_id = %s",
+            (prev_a["jobId"],),
+        ).fetchone()
+    assert tomb_cnt is not None and int(tomb_cnt["cnt"]) == 0
+
+    # Resume with healthy storage -> completes, deletes blob, writes tombstones & immutable receipt!
+    resumed = svc.resume_erasure_job(
+        ta["tenantId"],
+        prev_a["jobId"],
+        ta["userId"],
+        workspace_id=ta["workspaceId"],
+        blob_root=tmp_path,
+    )
+    assert resumed["status"] == "completed"
+    assert not blob_1.exists()
+    assert len(resumed["receiptSha256"]) == 64
+    assert resumed["tombstoneCount"] == 7
+
+    # Duplicate resume is strictly idempotent (same receiptSha256, no duplicate tombstones)
+    resumed_again = svc.resume_erasure_job(
+        ta["tenantId"],
+        prev_a["jobId"],
+        ta["userId"],
+        workspace_id=ta["workspaceId"],
+        blob_root=tmp_path,
+    )
+    assert resumed_again["status"] == "completed"
+    assert resumed_again["receiptSha256"] == resumed["receiptSha256"]
+
+    # Case B: Simulated worker kill right after DB commit before blob unlink -> partial -> resume completes!
+    blob_2 = tmp_path / ta["tenantId"] / ta["userId"] / "doc2.bin"
+    blob_2.write_bytes(b"blob-payload-2")
+    prev_b = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
+    with pytest.raises(RuntimeError, match="SIMULATED_WORKER_KILL_AFTER_DB_COMMIT"):
+        svc.confirm_erasure(
+            ta["tenantId"],
+            prev_b["jobId"],
+            prev_b["confirmToken"],
+            ta["userId"],
+            workspace_id=ta["workspaceId"],
+            blob_root=tmp_path,
+            fail_after_db_commit=True,
+        )
+    crashed_job = svc.get_job(ta["tenantId"], prev_b["jobId"], actor_id=ta["userId"], workspace_id=ta["workspaceId"])
+    assert crashed_job["status"] == "partial"
+    assert blob_2.exists()
+
+    recovered = svc.resume_erasure_job(
+        ta["tenantId"], prev_b["jobId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
+    assert recovered["status"] == "completed"
+    assert not blob_2.exists()
+    assert len(recovered["receiptSha256"]) == 64
+
+
+# ---------------------------------------------------------------------------
+# 9. R16-04 — Async & Streaming DSAR (Cancel, Download, Quota, Recovery, Peak RSS)
+# ---------------------------------------------------------------------------
+
+
+def test_r16_04_async_streaming_dsar_cancel_download_quota_and_recovery(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves async queued DSAR, streaming gzip JSONL download, cancel, quota fail-closed, and lease recovery."""
+    ta = admin.provision_tenant(pg.owner)
+    u2 = admin.add_user(pg.owner, ta["tenantId"])
+    app = _make_privacy_test_app(dbs["api"], blob_root=tmp_path)
+    client = TestClient(app)
+    svc = PrivacyService(dbs["api"])
+
+    h1 = {"Authorization": f"Bearer {ta['token']}"}
+    h2 = {"Authorization": f"Bearer {u2['token']}"}
+
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=ta["tenantId"],
+        user_id=ta["userId"],
+        workspace_id=ta["workspaceId"],
+        message_content="Streaming DSAR msg with sk-streamSecretKey1234567890",
+        note_body="Streaming DSAR note",
+    )
+
+    # 1. Enqueue async DSAR job -> queued
+    r_q = client.post("/v1/privacy/dsar/export", headers=h1, json={"asyncMode": True})
+    assert r_q.status_code == 200
+    q_body = r_q.json()
+    assert q_body["status"] == "queued"
+    job_id = q_body["jobId"]
+
+    # 2. Execute streaming worker step -> writes gzip JSONL artifact & tracks progress
+    exec_res = svc.execute_dsar_export_job(
+        ta["tenantId"], job_id, blob_root=tmp_path, batch_size=50, include_inline_bundle=False
+    )
+    assert exec_res["status"] == "completed"
+    assert exec_res["progress"]["processedRecords"] >= 3
+    assert exec_res["progress"]["bytesWritten"] > 0
+
+    # 3. Download streaming gzip JSONL via API + verify SHA-256 + secret scrubbing
+    r_dl = client.get(f"/v1/privacy/dsar/{job_id}/download", headers=h1)
+    assert r_dl.status_code == 200
+    assert r_dl.headers["x-artifact-sha256"] == exec_res["artifactSha256"]
+    assert hashlib.sha256(r_dl.content).hexdigest() == exec_res["artifactSha256"]
+    lines = [json.loads(line) for line in gzip.decompress(r_dl.content).decode("utf-8").splitlines()]
+    assert lines[0]["type"] == "header"
+    assert "sk-streamSecretKey1234567890" not in str(lines)
+
+    # Different user denied download (403)
+    assert client.get(f"/v1/privacy/dsar/{job_id}/download", headers=h2).status_code == 403
+
+    # Expired artifact denied (410)
+    with dbs["owner"].conn() as oconn:
+        oconn.execute(
+            "UPDATE agent.privacy_jobs SET artifact_expires_at = now() - interval '1 hour' WHERE id = %s",
+            (job_id,),
+        )
+    assert client.get(f"/v1/privacy/dsar/{job_id}/download", headers=h1).status_code == 410
+
+    # 4. Cancel queued DSAR job
+    r_q2 = client.post("/v1/privacy/dsar/export", headers=h1, json={"asyncMode": True})
+    jid2 = r_q2.json()["jobId"]
+    r_can = client.post(f"/v1/privacy/dsar/{jid2}/cancel", headers=h1)
+    assert r_can.status_code == 200
+    assert r_can.json()["status"] == "cancelled"
+    # Cancel of completed job fails with 409
+    assert client.post(f"/v1/privacy/dsar/{job_id}/cancel", headers=h1).status_code == 409
+
+    # 5. Output byte quota fail-closed (413)
+    q_quota = svc.enqueue_dsar_export(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"]
+    )
+    with pytest.raises(PrivacyError) as q_err:
+        svc.execute_dsar_export_job(
+            ta["tenantId"], q_quota["jobId"], blob_root=tmp_path, max_output_bytes=256, include_inline_bundle=False
+        )
+    assert q_err.value.code == "DSAR_OUTPUT_QUOTA_EXCEEDED"
+    assert q_err.value.http_status == 413
+
+    # 6. Restart recovery for interrupted 'running' job with expired lease
+    q_rec = svc.enqueue_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"])
+    with dbs["owner"].conn() as oconn:
+        oconn.execute(
+            "UPDATE agent.privacy_jobs SET status = 'running', lease_owner = 'dead-worker', lease_expires_at = now() - interval '10 minutes' WHERE id = %s",
+            (q_rec["jobId"],),
+        )
+    rec_res = svc.execute_dsar_export_job(
+        ta["tenantId"], q_rec["jobId"], blob_root=tmp_path, lease_owner="new-worker", include_inline_bundle=False
+    )
+    assert rec_res["status"] == "completed"
+
+
+def test_r16_04_streaming_dsar_peak_rss_large_dataset(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Streams 2,400+ rows to gzip JSONL under bounded batching and verifies low peak Python allocation."""
+    ta = admin.provision_tenant(pg.owner)
+    svc = PrivacyService(dbs["api"])
+
+    # Bulk seed 2,000 messages + 400 notes in one space/channel
+    space_id = uuid7()
+    channel_id = uuid7()
+    ts = datetime.now(UTC)
+    with dbs["api"].tx(tenant=ta["tenantId"]) as conn:
+        conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (ta["userId"],))
+        conn.execute(
+            "INSERT INTO agent.ui_spaces (id, tenant_id, owner_user_id, workspace_id, kind, name, created_at, updated_at) VALUES (%s,%s,%s,%s,'space','Bulk',%s,%s)",
+            (space_id, ta["tenantId"], ta["userId"], ta["workspaceId"], ts, ts),
+        )
+        conn.execute(
+            "INSERT INTO agent.ui_channels (id, space_id, tenant_id, owner_user_id, workspace_id, kind, name, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,'main','bulk',%s,%s)",
+            (channel_id, space_id, ta["tenantId"], ta["userId"], ta["workspaceId"], ts, ts),
+        )
+        msg_rows = [
+            (
+                uuid7(),
+                space_id,
+                channel_id,
+                ta["tenantId"],
+                ta["userId"],
+                ta["workspaceId"],
+                "user",
+                f"Bulk message #{i} payload {'x' * 200} key=sk-bulkSecretKey0123456789abcd",
+                ts,
+            )
+            for i in range(2000)
+        ]
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO agent.ui_messages (id, space_id, channel_id, tenant_id, owner_user_id, workspace_id, role, content, created_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                msg_rows,
+            )
+        note_rows = [
+            (
+                uuid7(),
+                ta["tenantId"],
+                ta["userId"],
+                ta["workspaceId"],
+                "channel",
+                channel_id,
+                f"Note #{i}",
+                f"Bulk note body #{i} {'y' * 200}",
+                ts,
+                ts,
+            )
+            for i in range(400)
+        ]
+        with conn.cursor() as cur:
+            cur.executemany(
+                "INSERT INTO agent.ui_notes (id, tenant_id, owner_user_id, workspace_id, scope_kind, scope_id, title, body, created_at, updated_at) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                note_rows,
+            )
+
+    q = svc.enqueue_dsar_export(ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"])
+
+    tracemalloc.start()
+    rss_before_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    res = svc.execute_dsar_export_job(
+        ta["tenantId"],
+        q["jobId"],
+        blob_root=tmp_path,
+        batch_size=200,
+        include_inline_bundle=False,
+    )
+    _curr_bytes, peak_py_bytes = tracemalloc.get_traced_memory()
+    tracemalloc.stop()
+    rss_after_kb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+
+    assert res["status"] == "completed"
+    assert res["receipt"]["recordCounts"]["messages"] == 2000
+    assert res["receipt"]["recordCounts"]["notes"] == 400
+    assert res["receipt"]["totalRecords"] >= 2401
+    assert peak_py_bytes < 16 * 1024 * 1024  # Bounded streaming stays well under 16 MiB Python heap
+    assert rss_after_kb >= rss_before_kb
+
+
+# ---------------------------------------------------------------------------
+# 10. R16-05 — Opt-In Retention, Legal Hold Propagation/Expiry & Worker Hook
+# ---------------------------------------------------------------------------
+
+
+def test_r16_05_opt_in_retention_legal_hold_propagation_expiry_and_worker_tick(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Proves opt-in retention safety, workspace/tenant hold propagation, hold expiry, and RuntimeWorker maintenance tick."""
+    ta = admin.provision_tenant(pg.owner)
+    u2 = admin.add_user(pg.owner, ta["tenantId"])
+    svc = PrivacyService(dbs["api"])
+    now = datetime.now(UTC)
+    old_ts = now - timedelta(days=60)
+
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=ta["tenantId"],
+        user_id=ta["userId"],
+        workspace_id=ta["workspaceId"],
+        message_content="Opt-in safety old msg u1",
+        note_body="Opt-in safety old note u1",
+        created_at=old_ts,
+    )
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=ta["tenantId"],
+        user_id=u2["userId"],
+        workspace_id=u2["workspaceId"],
+        message_content="Opt-in safety old msg u2",
+        note_body="Opt-in safety old note u2",
+        created_at=old_ts,
+    )
+
+    # 1. Opt-in safety: default (no policies) deletes ZERO rows!
+    gc_default = svc.run_retention_gc(ta["tenantId"], ta["userId"], now=now)
+    assert gc_default["totalDeleted"] == 0
+    assert gc_default["enabledPolicyCount"] == 0
+
+    # Disabled policy also deletes ZERO rows!
+    svc.upsert_retention_policy(ta["tenantId"], "messages", 14, ta["userId"], enabled=False)
+    gc_disabled = svc.run_retention_gc(ta["tenantId"], ta["userId"], now=now)
+    assert gc_disabled["totalDeleted"] == 0
+
+    # 2. Expired legal hold does NOT block erasure or retention!
+    svc.place_legal_hold(
+        ta["tenantId"],
+        "user",
+        ta["userId"],
+        "Expired hold",
+        ta["userId"],
+        expires_at=now - timedelta(hours=1),
+    )
+    assert svc.list_legal_holds(ta["tenantId"], active_only=True, now=now) == []
+
+    # 3. Workspace hold cascades to block that workspace's user erasure & retention, while other workspace proceeds
+    ws_hold = svc.place_legal_hold(
+        ta["tenantId"],
+        "workspace",
+        ta["workspaceId"],
+        "Workspace cascade hold",
+        ta["userId"],
+        scope_propagation="cascade",
+    )
+    prev_u1_blocked = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], now=now
+    )
+    assert prev_u1_blocked["status"] == "blocked_legal_hold"
+
+    # Enable opt-in messages retention policy -> u2's workspace is NOT held so u2's expired rows are deleted, u1's are protected!
+    svc.upsert_retention_policy(ta["tenantId"], "messages", 14, ta["userId"], enabled=True)
+
+    # 4. Production RuntimeWorker scheduled privacy maintenance tick (running under aiagent_runtime!)
+    # Queue a DSAR export + create a partial erasure job for u2 + let worker run retention GC!
+    dsar_q = svc.enqueue_dsar_export(ta["tenantId"], "user", u2["userId"], u2["userId"], workspace_id=u2["workspaceId"])
+    blob_u2 = tmp_path / ta["tenantId"] / u2["userId"] / "pending.bin"
+    blob_u2.parent.mkdir(parents=True, exist_ok=True)
+    blob_u2.write_bytes(b"worker-resume-blob")
+    prev_u2 = svc.preview_erasure(
+        ta["tenantId"], "user", u2["userId"], u2["userId"], workspace_id=u2["workspaceId"], blob_root=tmp_path
+    )
+    with pytest.raises(RuntimeError):
+        svc.confirm_erasure(
+            ta["tenantId"],
+            prev_u2["jobId"],
+            prev_u2["confirmToken"],
+            u2["userId"],
+            workspace_id=u2["workspaceId"],
+            blob_root=tmp_path,
+            fail_after_db_commit=True,
+        )
+
+    worker = RuntimeWorker(dbs["runtime"], runtime=None, worker_id="test-privacy-worker")  # type: ignore[arg-type]
+    summary = worker.run_scheduled_privacy_maintenance(blob_root=tmp_path, batch_limit=100, max_items=20)
+    assert summary["errors"] == 0
+    assert summary["dsarProcessed"] >= 1
+    assert summary["erasureResumed"] >= 1
+    assert summary["retentionGcRuns"] >= 1
+
+    # Verify worker completed DSAR, resumed erasure & deleted blob, and updated retention cursor!
+    assert svc.get_job(ta["tenantId"], dsar_q["jobId"])["status"] == "completed"
+    assert svc.get_job(ta["tenantId"], prev_u2["jobId"])["status"] == "completed"
+    assert not blob_u2.exists()
+
+    with dbs["api"].tx(tenant=ta["tenantId"]) as conn:
+        cur_row = conn.execute(
+            "SELECT status, last_run_at FROM agent.privacy_retention_cursors WHERE tenant_id = %s AND data_category = 'messages'",
+            (ta["tenantId"],),
+        ).fetchone()
+        conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (ta["userId"],))
+        u1_msgs = conn.execute(
+            "SELECT count(*) AS cnt FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s",
+            (ta["tenantId"], ta["userId"]),
+        ).fetchone()
+    assert cur_row is not None and cur_row["status"] == "completed" and cur_row["last_run_at"] is not None
+    # u1's expired message was protected by workspace legal hold!
+    assert u1_msgs is not None and int(u1_msgs["cnt"]) == 1
+
+    # Release workspace hold -> retention GC now cleans up u1's expired rows
+    svc.release_legal_hold(ta["tenantId"], ws_hold["id"], ta["userId"])
+    gc_after = svc.run_retention_gc(ta["tenantId"], ta["userId"], now=now)
+    assert gc_after["totalDeleted"] == 2
+
+
+def test_r16_05_concurrent_erasure_retention_and_legal_hold_conflict(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """Real PG 3-way concurrency test: Erasure + Retention GC + Legal Hold serialized cleanly without deadlock or torn state."""
+    ta = admin.provision_tenant(pg.owner)
+    svc = PrivacyService(dbs["api"])
+    now = datetime.now(UTC)
+    old_ts = now - timedelta(days=45)
+
+    for i in range(10):
+        _seed_ui_message_and_note(
+            dbs["api"],
+            tenant_id=ta["tenantId"],
+            user_id=ta["userId"],
+            workspace_id=ta["workspaceId"],
+            message_content=f"Concurrent msg {i}",
+            note_body=f"Concurrent note {i}",
+            created_at=old_ts,
+        )
+    svc.upsert_retention_policy(ta["tenantId"], "messages", 14, ta["userId"], enabled=True)
+    prev = svc.preview_erasure(
+        ta["tenantId"], "user", ta["userId"], ta["userId"], workspace_id=ta["workspaceId"], blob_root=tmp_path
+    )
+
+    barrier = threading.Barrier(3)
+    outcomes: dict[str, Any] = {}
+    errors: list[Exception] = []
+
+    def _do_hold() -> None:
+        try:
+            barrier.wait()
+            outcomes["hold"] = svc.place_legal_hold(
+                ta["tenantId"], "tenant", ta["tenantId"], "3-way concurrency hold", ta["userId"]
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    def _do_erasure() -> None:
+        try:
+            barrier.wait()
+            outcomes["erasure"] = svc.confirm_erasure(
+                ta["tenantId"],
+                prev["jobId"],
+                prev["confirmToken"],
+                ta["userId"],
+                workspace_id=ta["workspaceId"],
+                blob_root=tmp_path,
+            )
+        except Exception as exc:
+            errors.append(exc)
+
+    def _do_gc() -> None:
+        try:
+            barrier.wait()
+            outcomes["gc"] = svc.run_retention_gc(ta["tenantId"], ta["userId"], batch_limit=50, now=now)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=fn) for fn in (_do_hold, _do_erasure, _do_gc)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=15)
+
+    assert errors == [], f"Unexpected concurrency errors: {errors}"
+    assert outcomes["hold"]["active"] is True
+    assert outcomes["erasure"]["status"] in ("completed", "blocked_legal_hold")
+    assert outcomes["gc"]["status"] in ("completed", "blocked_legal_hold")

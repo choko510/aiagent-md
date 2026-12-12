@@ -184,6 +184,7 @@ fn erasure_preview_and_confirm_redact_confirm_token_in_debug() {
         confirm_token: Some(secret_token.to_owned()),
         blocked_by_legal_hold: false,
         blocking_hold_ids: vec![],
+        active_legal_holds: vec![],
         estimated_counts: Default::default(),
         expires_at: Some("2026-12-12T02:00:00Z".to_owned()),
     };
@@ -392,4 +393,128 @@ fn product_client_executes_privacy_lifecycle_endpoints_and_fail_closes_invalid_w
     assert_eq!(updated.retention_days, 180);
 
     handle.join().expect("server thread");
+}
+
+#[test]
+fn r16_async_dsar_partial_erasure_and_admin_endpoints_work_end_to_end() {
+    use client_transport::{
+        DsarCancelResponse, DsarDownloadResponse, ErasureConfirmResponse,
+        ROUTE_PRIVACY_RETENTION_GC_RUN, ReleaseLegalHoldResponse, RunRetentionGcRequest,
+        RunRetentionGcResponse, route_privacy_dsar_cancel, route_privacy_dsar_download,
+        route_privacy_erasure_retry,
+    };
+
+    assert_eq!(ROUTE_PRIVACY_RETENTION_GC_RUN, "/v1/privacy/retention-gc/run");
+    assert_eq!(
+        route_privacy_dsar_cancel("dsar-9").unwrap(),
+        "/v1/privacy/dsar/dsar-9/cancel"
+    );
+    assert_eq!(
+        route_privacy_dsar_download("dsar-9").unwrap(),
+        "/v1/privacy/dsar/dsar-9/download"
+    );
+    assert_eq!(
+        route_privacy_erasure_retry("erase-9").unwrap(),
+        "/v1/privacy/erasure/erase-9/retry"
+    );
+    assert!(route_privacy_dsar_cancel("../bad").is_err());
+    assert!(route_privacy_dsar_download("a/b").is_err());
+    assert!(route_privacy_erasure_retry("").is_err());
+
+    // Live FastAPI inventory alias ("inventory" instead of "categories")
+    let inv_json = r#"{
+        "tenantId": "t-1",
+        "inventory": [
+            {"dataCategory": "messages", "recordCount": 15, "retentionDays": 90}
+        ]
+    }"#;
+    let inv: PrivacyInventoryResponse = serde_json::from_str(inv_json).expect("parse inventory");
+    assert_eq!(inv.tenant_id.as_deref(), Some("t-1"));
+    assert_eq!(inv.categories.len(), 1);
+    assert_eq!(inv.categories[0].record_count, 15);
+
+    // Partial / retryable erasure response
+    let partial_json = r#"{
+        "jobId": "erase-9",
+        "status": "partial",
+        "retryable": true,
+        "failedStores": ["blob_storage"],
+        "receipt": {"totalDeletedRows": 42}
+    }"#;
+    let partial: ErasureConfirmResponse =
+        serde_json::from_str(partial_json).expect("parse partial erasure");
+    assert_eq!(partial.status, PrivacyJobStatus::Partial);
+    assert!(partial.retryable);
+    assert_eq!(partial.failed_stores, vec!["blob_storage"]);
+
+    // Loopback HTTP roundtrip for new R16 endpoints
+    let (base_url, handle) = spawn_test_server(5, |method, path, _headers, _body| match (method, path) {
+        ("POST", "/v1/privacy/dsar/dsar-9/cancel") => (
+            200,
+            vec![],
+            br#"{"jobId":"dsar-9","status":"cancelled","cancelledAt":"2026-12-12T05:00:00Z","message":"Cancelled by requester"}"#.to_vec(),
+        ),
+        ("GET", "/v1/privacy/dsar/dsar-9/download") => (
+            200,
+            vec![],
+            br#"{"jobId":"dsar-9","bundleSha256":"abc123","downloadUrl":"/v1/privacy/dsar/dsar-9/download","contentType":"application/json","bytesSize":2048}"#.to_vec(),
+        ),
+        ("POST", "/v1/privacy/erasure/erase-9/retry") => (
+            200,
+            vec![],
+            br#"{"jobId":"erase-9","status":"completed","retryable":false,"failedStores":[],"receipt":{"totalDeletedRows":42,"deletedBlobs":2}}"#.to_vec(),
+        ),
+        ("POST", "/v1/privacy/legal-holds/hold-7/release") => (
+            200,
+            vec![],
+            br#"{"legalHold":{"id":"hold-7","subjectType":"user","subjectId":"u-7","reason":"Resolved","releasedAt":"2026-12-12T05:01:00Z"}}"#.to_vec(),
+        ),
+        ("POST", "/v1/privacy/retention-gc/run") => (
+            200,
+            vec![],
+            br#"{"jobId":"gc-1","status":"completed","deletedCounts":{"messages":10},"totalDeletedRows":10,"deferred":false,"skippedLegalHold":false}"#.to_vec(),
+        ),
+        _ => (404, vec![], br#"{"error":"not_found"}"#.to_vec()),
+    });
+
+    let origin = ProductOrigin::parse_allowing_loopback_http(&base_url).expect("loopback origin");
+    let cfg = ProductClientConfig::new(origin, AuthCredentials::bearer("tok-test").expect("bearer"));
+    let client = ProductClient::new(cfg).expect("client");
+
+    let cancelled: DsarCancelResponse = client
+        .cancel_dsar_export("dsar-9", Some("idem-cancel-1"))
+        .expect("cancel dsar");
+    assert_eq!(cancelled.status, PrivacyJobStatus::Cancelled);
+
+    let dl: DsarDownloadResponse = client.download_dsar_export("dsar-9").expect("download dsar");
+    assert_eq!(dl.bundle_sha256.as_deref(), Some("abc123"));
+    assert_eq!(dl.bytes_size, Some(2048));
+
+    let retried: ErasureConfirmResponse = client
+        .retry_privacy_erasure("erase-9", Some("idem-retry-1"))
+        .expect("retry erasure");
+    assert_eq!(retried.status, PrivacyJobStatus::Completed);
+    assert!(!retried.retryable);
+
+    let released: ReleaseLegalHoldResponse = client
+        .release_privacy_legal_hold("hold-7", Some("idem-rel-1"))
+        .expect("release hold");
+    assert!(!released.legal_hold.is_active());
+
+    let gc: RunRetentionGcResponse = client
+        .run_privacy_retention_gc(
+            &RunRetentionGcRequest {
+                batch_limit: Some(500),
+            },
+            Some("idem-gc-1"),
+        )
+        .expect("run retention gc");
+    assert_eq!(gc.status, Some(PrivacyJobStatus::Completed));
+    assert_eq!(gc.total_deleted_rows, 10);
+
+    // Traversal fail-closed check
+    assert!(client.cancel_dsar_export("../x", None).is_err());
+    assert!(client.download_dsar_export("bad/id").is_err());
+
+    let _ = handle.join();
 }

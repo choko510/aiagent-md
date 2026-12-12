@@ -1,16 +1,22 @@
-//! Typed wire DTOs for the CAMP-K Phase K2 Privacy Lifecycle API (`/v1/privacy/*`).
+//! Typed wire DTOs for the CAMP-K Phase K2 / R16 Privacy Lifecycle API (`/v1/privacy/*`).
 //!
 //! Aligned 1-to-1 with `backend/migrations/0071_camp_k2_privacy_lifecycle.up.sql`
 //! and the `/v1/privacy/*` REST endpoints:
 //! - `GET  /v1/privacy/inventory`
 //! - `GET  /v1/privacy/jobs`
+//! - `GET  /v1/privacy/jobs/{job_id}`
 //! - `POST /v1/privacy/dsar/export`
+//! - `POST /v1/privacy/dsar/{job_id}/cancel`
+//! - `GET  /v1/privacy/dsar/{job_id}/download`
 //! - `POST /v1/privacy/erasure/preview`
 //! - `POST /v1/privacy/erasure/{job_id}/confirm`
+//! - `POST /v1/privacy/erasure/{job_id}/retry`
 //! - `GET  /v1/privacy/legal-holds`
 //! - `POST /v1/privacy/legal-holds`
+//! - `POST /v1/privacy/legal-holds/{hold_id}/release`
 //! - `GET  /v1/privacy/retention-policies`
 //! - `PUT  /v1/privacy/retention-policies`
+//! - `POST /v1/privacy/retention-gc/run`
 //!
 //! Pure serde structs — compiles on all targets (`x86_64`, `wasm32-unknown-unknown`,
 //! `aarch64-apple-ios`, Android) with zero OS-specific dependencies.
@@ -55,8 +61,27 @@ pub enum PrivacyJobStatus {
     Queued,
     Running,
     Completed,
+    Partial,
+    Cancelled,
     BlockedLegalHold,
     Failed,
+}
+
+impl PrivacyJobStatus {
+    /// Canonical wire string representation matching backend `agent.privacy_jobs.status`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Previewed => "previewed",
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Partial => "partial",
+            Self::Cancelled => "cancelled",
+            Self::BlockedLegalHold => "blocked_legal_hold",
+            Self::Failed => "failed",
+        }
+    }
 }
 
 /// Governed data category matching `agent.privacy_retention_policies.data_category`.
@@ -72,7 +97,7 @@ pub enum PrivacyDataCategory {
     PrivacyJobs,
 }
 
-/// Summary of a durable privacy job (`GET /v1/privacy/jobs`).
+/// Summary of a durable privacy job (`GET /v1/privacy/jobs`, `GET /v1/privacy/jobs/{job_id}`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyJobSummary {
@@ -106,6 +131,13 @@ pub struct PrivacyJobSummary {
 pub struct PrivacyJobsListResponse {
     #[serde(default, alias = "items")]
     pub jobs: Vec<PrivacyJobSummary>,
+}
+
+/// `GET /v1/privacy/jobs/{job_id}` response envelope.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrivacyJobDetailResponse {
+    pub job: PrivacyJobSummary,
 }
 
 /// Summary of a legal hold (`GET /v1/privacy/legal-holds`, `POST /v1/privacy/legal-holds`).
@@ -154,6 +186,14 @@ pub struct CreateLegalHoldRequest {
     pub reason: String,
 }
 
+/// `POST /v1/privacy/legal-holds/{hold_id}/release` response envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReleaseLegalHoldResponse {
+    #[serde(alias = "legal_hold")]
+    pub legal_hold: LegalHoldSummary,
+}
+
 /// Summary of a per-category retention policy (`GET/PUT /v1/privacy/retention-policies`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -194,6 +234,34 @@ pub struct UpdateRetentionPolicyRequest {
     pub enabled: bool,
 }
 
+/// `POST /v1/privacy/retention-gc/run` request body.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRetentionGcRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_limit: Option<u32>,
+}
+
+/// `POST /v1/privacy/retention-gc/run` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRetentionGcResponse {
+    #[serde(default, alias = "job_id", alias = "id")]
+    pub job_id: Option<String>,
+    #[serde(default)]
+    pub status: Option<PrivacyJobStatus>,
+    #[serde(default, alias = "deleted_counts")]
+    pub deleted_counts: BTreeMap<String, u64>,
+    #[serde(default, alias = "total_deleted_rows")]
+    pub total_deleted_rows: u64,
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default, alias = "retry_after_s")]
+    pub retry_after_s: Option<u64>,
+    #[serde(default, alias = "skipped_legal_hold")]
+    pub skipped_legal_hold: bool,
+}
+
 /// Single category entry inside `GET /v1/privacy/inventory`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -210,11 +278,13 @@ pub struct PrivacyInventoryCategory {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrivacyInventoryResponse {
+    #[serde(default, alias = "tenant_id")]
+    pub tenant_id: Option<String>,
     #[serde(default, alias = "subject_type")]
     pub subject_type: Option<PrivacySubjectType>,
     #[serde(default, alias = "subject_id")]
     pub subject_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "inventory")]
     pub categories: Vec<PrivacyInventoryCategory>,
     #[serde(default, alias = "active_legal_hold_count")]
     pub active_legal_hold_count: usize,
@@ -232,7 +302,7 @@ pub struct DsarExportRequest {
     pub categories: Option<Vec<PrivacyDataCategory>>,
 }
 
-/// `POST /v1/privacy/dsar/export` response.
+/// `POST /v1/privacy/dsar/export` response (supports both async `queued`/`running` and completed jobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DsarExportResponse {
@@ -243,6 +313,10 @@ pub struct DsarExportResponse {
     pub subject_type: PrivacySubjectType,
     #[serde(alias = "subject_id")]
     pub subject_id: String,
+    #[serde(default, alias = "progress_pct")]
+    pub progress_pct: Option<u8>,
+    #[serde(default)]
+    pub cancelable: bool,
     #[serde(default, alias = "bundle_sha256")]
     pub bundle_sha256: Option<String>,
     #[serde(default, alias = "download_url")]
@@ -251,6 +325,37 @@ pub struct DsarExportResponse {
     pub record_counts: BTreeMap<String, u64>,
     #[serde(default, alias = "created_at")]
     pub created_at: Option<String>,
+}
+
+/// `POST /v1/privacy/dsar/{job_id}/cancel` response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsarCancelResponse {
+    #[serde(alias = "job_id", alias = "id")]
+    pub job_id: String,
+    pub status: PrivacyJobStatus,
+    #[serde(default, alias = "cancelled_at")]
+    pub cancelled_at: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// `GET /v1/privacy/dsar/{job_id}/download` response metadata/payload.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DsarDownloadResponse {
+    #[serde(alias = "job_id", alias = "id")]
+    pub job_id: String,
+    #[serde(default, alias = "bundle_sha256")]
+    pub bundle_sha256: Option<String>,
+    #[serde(default, alias = "download_url")]
+    pub download_url: Option<String>,
+    #[serde(default, alias = "content_type")]
+    pub content_type: Option<String>,
+    #[serde(default, alias = "bytes_size")]
+    pub bytes_size: Option<u64>,
+    #[serde(default)]
+    pub bundle: Option<Value>,
 }
 
 /// `POST /v1/privacy/erasure/preview` request body.
@@ -285,6 +390,8 @@ pub struct ErasurePreviewResponse {
     pub blocked_by_legal_hold: bool,
     #[serde(default, alias = "blocking_hold_ids")]
     pub blocking_hold_ids: Vec<String>,
+    #[serde(default, alias = "active_legal_holds")]
+    pub active_legal_holds: Vec<LegalHoldSummary>,
     #[serde(default, alias = "estimated_counts")]
     pub estimated_counts: BTreeMap<String, u64>,
     #[serde(default, alias = "expires_at")]
@@ -304,6 +411,7 @@ impl fmt::Debug for ErasurePreviewResponse {
             )
             .field("blocked_by_legal_hold", &self.blocked_by_legal_hold)
             .field("blocking_hold_ids", &self.blocking_hold_ids)
+            .field("active_legal_holds", &self.active_legal_holds)
             .field("estimated_counts", &self.estimated_counts)
             .field("expires_at", &self.expires_at)
             .finish()
@@ -328,7 +436,7 @@ impl fmt::Debug for ErasureConfirmRequest {
     }
 }
 
-/// `POST /v1/privacy/erasure/{job_id}/confirm` response.
+/// `POST /v1/privacy/erasure/{job_id}/confirm` and `POST /v1/privacy/erasure/{job_id}/retry` response.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ErasureConfirmResponse {
@@ -337,6 +445,14 @@ pub struct ErasureConfirmResponse {
     pub status: PrivacyJobStatus,
     #[serde(default, alias = "receipt_json")]
     pub receipt: Value,
+    #[serde(default)]
+    pub retryable: bool,
+    #[serde(default, alias = "failed_stores")]
+    pub failed_stores: Vec<String>,
+    #[serde(default, alias = "blocked_by_legal_hold")]
+    pub blocked_by_legal_hold: bool,
+    #[serde(default, alias = "error_code")]
+    pub error_code: Option<String>,
     #[serde(default, alias = "completed_at")]
     pub completed_at: Option<String>,
 }

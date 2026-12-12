@@ -1,21 +1,25 @@
-"""HTTP routes for CAMP-K Phase K2 Privacy Lifecycle API (SPEC-GAP-0105, R13).
+"""HTTP routes for CAMP-K Phase K2 Privacy Lifecycle API (SPEC-GAP-0105, R16-01..R16-05).
 
-All endpoints require `auth_scope` and derive `tenant_id` / `actor_id` exclusively
-from the authenticated caller scope (never from client-supplied request bodies).
+All endpoints require `auth_scope` and derive `tenant_id` / `actor_id` / `workspace_id`
+exclusively from the authenticated caller scope (never from client-supplied request bodies)
+and re-verify live DB active user/membership/role authority.
 """
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 from aiagent_core.privacy import (
+    DEFAULT_DSAR_MAX_OUTPUT_BYTES,
     DEFAULT_GC_BATCH_LIMIT,
+    PRIVACY_ADMIN_ROLES,
     PrivacyError,
     PrivacyService,
 )
 from aiagent_core.resources import ResourceGovernor
 from fastapi import APIRouter, Depends, HTTPException, Query
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
 
@@ -24,6 +28,11 @@ class _SubjectRequest(BaseModel):
 
     subject_type: str = Field(default="user", alias="subjectType")
     subject_id: str | None = Field(default=None, alias="subjectId")
+
+
+class _DsarExportRequest(_SubjectRequest):
+    async_mode: bool = Field(default=False, alias="asyncMode")
+    max_output_bytes: int | None = Field(default=None, alias="maxOutputBytes", ge=256)
 
 
 class _ConfirmErasureRequest(BaseModel):
@@ -38,6 +47,8 @@ class _PlaceLegalHoldRequest(BaseModel):
     subject_type: str = Field(default="user", alias="subjectType")
     subject_id: str | None = Field(default=None, alias="subjectId")
     reason: str = Field(..., min_length=1, max_length=2000)
+    expires_at: datetime | None = Field(default=None, alias="expiresAt")
+    scope_propagation: str = Field(default="cascade", alias="scopePropagation")
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -72,29 +83,38 @@ def _resolve_subject_id(scope: Any, subject_type: str, explicit_subject_id: str 
     return str(scope.user_id)
 
 
-_PRIVACY_ADMIN_ROLES = frozenset({"admin", "owner", "compliance", "system"})
+def _scope_workspace_id(scope: Any) -> str | None:
+    ws = getattr(scope, "workspace_id", None)
+    return str(ws) if ws is not None and str(ws).strip() else None
 
 
-def _is_privacy_admin(db: Any, scope: Any) -> bool:
-    role = str(getattr(scope, "role_code", "") or getattr(scope, "role", "") or "").strip().lower()
-    if role in _PRIVACY_ADMIN_ROLES:
-        return True
-    scopes = getattr(scope, "scopes", ()) or ()
-    if any(str(sc).strip().lower() in ("privacy:admin", "admin", "*") for sc in scopes):
-        return True
+def _verify_live_db_membership(db: Any, scope: Any) -> tuple[bool, bool]:
+    """Return `(is_active, is_admin)` verified against live PostgreSQL user + membership tables."""
     if db is not None and hasattr(db, "tx"):
         with db.tx(tenant=str(scope.tenant_id)) as conn:
             row = conn.execute(
                 """
-                SELECT role_code
-                FROM agent.tenant_memberships
-                WHERE tenant_id = %s AND user_id = %s AND disabled_at IS NULL
+                SELECT u.disabled_at AS user_disabled_at,
+                       tm.role_code,
+                       tm.disabled_at AS membership_disabled_at
+                FROM agent.users u
+                JOIN agent.tenant_memberships tm
+                  ON tm.user_id = u.id AND tm.tenant_id = %s
+                WHERE u.id = %s
                 """,
                 (str(scope.tenant_id), str(scope.user_id)),
             ).fetchone()
-            if row is not None and str(row["role_code"]).strip().lower() in _PRIVACY_ADMIN_ROLES:
-                return True
-    return False
+            if row is None or row["user_disabled_at"] is not None or row["membership_disabled_at"] is not None:
+                return False, False
+            is_admin = str(row["role_code"]).strip().lower() in PRIVACY_ADMIN_ROLES
+            return True, is_admin
+    # Fallback only for unit stubs without a real DB handle
+    role = str(getattr(scope, "role_code", "") or getattr(scope, "role", "") or "").strip().lower()
+    scopes = getattr(scope, "scopes", ()) or ()
+    is_admin = role in PRIVACY_ADMIN_ROLES or any(
+        str(sc).strip().lower() in ("privacy:admin", "admin", "*") for sc in scopes
+    )
+    return True, is_admin
 
 
 def _require_privacy_auth(
@@ -104,15 +124,25 @@ def _require_privacy_auth(
     subject_type: str | None = None,
     subject_id: str | None = None,
     admin_only: bool = False,
-) -> None:
-    if _is_privacy_admin(db, scope):
-        return
+) -> bool:
+    """Verify active DB membership and role/subject authorization. Returns `is_admin`."""
+    is_active, is_admin = _verify_live_db_membership(db, scope)
+    if not is_active:
+        raise HTTPException(
+            status_code=403,
+            detail={
+                "error": "ACTOR_DISABLED_OR_UNAUTHORIZED",
+                "message": "Caller is disabled or does not hold an active membership in this tenant",
+            },
+        )
+    if is_admin:
+        return True
     if admin_only:
         raise HTTPException(
             status_code=403,
             detail={"error": "PRIVACY_ADMIN_REQUIRED", "message": "Admin or compliance role required"},
         )
-    if subject_type != "user" or str(subject_id) != str(scope.user_id):
+    if subject_type is not None and (subject_type != "user" or str(subject_id) != str(scope.user_id)):
         raise HTTPException(
             status_code=403,
             detail={
@@ -120,6 +150,16 @@ def _require_privacy_auth(
                 "message": "Non-admin callers may only access their own user privacy lifecycle",
             },
         )
+    return False
+
+
+def _stream_file_chunks(path: Path, chunk_size: int = 65536) -> Iterator[bytes]:
+    with path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            yield chunk
 
 
 def build_privacy_router(
@@ -137,11 +177,12 @@ def build_privacy_router(
         return PrivacyService(get_db())
 
     # ------------------------------------------------------------------
-    # R9 — Privacy Data Inventory
+    # R16-03 — Privacy Data Inventory
     # ------------------------------------------------------------------
 
     @router.get("/inventory")
     def get_inventory(s: S) -> dict[str, Any]:
+        _require_privacy_auth(get_db(), s)
         svc = _service()
         inv = svc.get_inventory()
         return {
@@ -151,7 +192,7 @@ def build_privacy_router(
         }
 
     # ------------------------------------------------------------------
-    # Privacy Jobs
+    # R16-01 — Privacy Jobs (Owner / Subject / Workspace / Live RBAC)
     # ------------------------------------------------------------------
 
     @router.get("/jobs")
@@ -163,7 +204,14 @@ def build_privacy_router(
     ) -> dict[str, Any]:
         svc = _service()
         try:
-            jobs = svc.list_jobs(str(s.tenant_id), kind=kind, status=status, limit=limit)
+            jobs = svc.list_jobs(
+                str(s.tenant_id),
+                actor_id=str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+                kind=kind,
+                status=status,
+                limit=limit,
+            )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
         return {"jobs": jobs}
@@ -172,21 +220,26 @@ def build_privacy_router(
     def get_job(job_id: str, s: S) -> dict[str, Any]:
         svc = _service()
         try:
-            job = svc.get_job(str(s.tenant_id), job_id)
+            job = svc.get_job(
+                str(s.tenant_id),
+                job_id,
+                actor_id=str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+            )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
         return {"job": job}
 
     # ------------------------------------------------------------------
-    # R10 — DSAR Streaming Export
+    # R16-04 — Async & Streaming DSAR Export / Cancel / Download
     # ------------------------------------------------------------------
 
     @router.post("/dsar/export")
     def create_dsar_export(
         s: S,
-        body: _SubjectRequest | None = None,
+        body: _DsarExportRequest | None = None,
     ) -> dict[str, Any]:
-        req = body or _SubjectRequest()
+        req = body or _DsarExportRequest()
         subject_id = _resolve_subject_id(s, req.subject_type, req.subject_id)
         _require_privacy_auth(get_db(), s, subject_type=req.subject_type, subject_id=subject_id)
         svc = _service()
@@ -196,16 +249,57 @@ def build_privacy_router(
                 req.subject_type,
                 subject_id,
                 str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+                blob_root=blob_root,
+                async_mode=req.async_mode,
+                max_output_bytes=req.max_output_bytes or DEFAULT_DSAR_MAX_OUTPUT_BYTES,
+                resource_governor=resource_governor,
+                include_inline_bundle=not req.async_mode,
             )
-            res.setdefault("status", "completed")
             res.setdefault("subjectType", req.subject_type)
             res.setdefault("subjectId", subject_id)
             return res
         except PrivacyError as exc:
             raise _http_error(exc) from exc
 
+    @router.post("/dsar/{job_id}/cancel")
+    def cancel_dsar_export(job_id: str, s: S) -> dict[str, Any]:
+        svc = _service()
+        try:
+            return svc.cancel_dsar_export(
+                str(s.tenant_id),
+                job_id,
+                str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+            )
+        except PrivacyError as exc:
+            raise _http_error(exc) from exc
+
+    @router.get("/dsar/{job_id}/download")
+    def download_dsar_export(job_id: str, s: S) -> StreamingResponse:
+        svc = _service()
+        try:
+            info = svc.open_dsar_download(
+                str(s.tenant_id),
+                job_id,
+                str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+                blob_root=blob_root,
+            )
+        except PrivacyError as exc:
+            raise _http_error(exc) from exc
+        headers = {
+            "Content-Disposition": f'attachment; filename="{info["filename"]}"',
+            "X-Artifact-Sha256": str(info["sha256"]),
+        }
+        return StreamingResponse(
+            _stream_file_chunks(info["path"]),
+            media_type="application/gzip",
+            headers=headers,
+        )
+
     # ------------------------------------------------------------------
-    # R11 — Durable Two-Step Multi-Store Erasure
+    # R16-01 & R16-02 — Durable Two-Step Multi-Store Erasure
     # ------------------------------------------------------------------
 
     @router.post("/erasure/preview")
@@ -223,13 +317,14 @@ def build_privacy_router(
                 req.subject_type,
                 subject_id,
                 str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
                 blob_root=blob_root,
             )
             preview = res.get("preview") or {}
             res.setdefault("subjectType", req.subject_type)
             res.setdefault("subjectId", subject_id)
             res.setdefault("blockingHoldIds", [h["id"] for h in (res.get("activeLegalHolds") or []) if "id" in h])
-            res.setdefault("estimatedCounts", preview.get("tableCounts") or {})
+            res.setdefault("estimatedCounts", preview.get("matchingCounts") or {})
             return res
         except PrivacyError as exc:
             raise _http_error(exc) from exc
@@ -247,6 +342,7 @@ def build_privacy_router(
                 job_id,
                 body.confirm_token,
                 str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
                 blob_root=blob_root,
             )
         except PrivacyError as exc:
@@ -254,8 +350,22 @@ def build_privacy_router(
         status_code = 409 if result.get("blockedByLegalHold") else 200
         return JSONResponse(status_code=status_code, content=result)
 
+    @router.post("/erasure/{job_id}/resume")
+    def resume_erasure(job_id: str, s: S) -> dict[str, Any]:
+        svc = _service()
+        try:
+            return svc.resume_erasure_job(
+                str(s.tenant_id),
+                job_id,
+                str(s.user_id),
+                workspace_id=_scope_workspace_id(s),
+                blob_root=blob_root,
+            )
+        except PrivacyError as exc:
+            raise _http_error(exc) from exc
+
     # ------------------------------------------------------------------
-    # R12 — Legal Holds
+    # R16-05 — Legal Holds
     # ------------------------------------------------------------------
 
     @router.get("/legal-holds")
@@ -263,6 +373,7 @@ def build_privacy_router(
         s: S,
         active_only: bool = Query(default=False, alias="activeOnly"),
     ) -> dict[str, Any]:
+        _require_privacy_auth(get_db(), s)
         svc = _service()
         try:
             holds = svc.list_legal_holds(str(s.tenant_id), active_only=active_only)
@@ -286,6 +397,8 @@ def build_privacy_router(
                 body.reason,
                 str(s.user_id),
                 metadata=body.metadata,
+                expires_at=body.expires_at,
+                scope_propagation=body.scope_propagation,
             )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
@@ -293,20 +406,26 @@ def build_privacy_router(
 
     @router.post("/legal-holds/{hold_id}/release")
     def release_legal_hold(hold_id: str, s: S) -> dict[str, Any]:
-        svc = _service()
         _require_privacy_auth(get_db(), s, admin_only=True)
+        svc = _service()
         try:
-            hold = svc.release_legal_hold(str(s.tenant_id), hold_id, str(s.user_id))
+            hold = svc.release_legal_hold(
+                str(s.tenant_id),
+                hold_id,
+                str(s.user_id),
+                require_admin_check=True,
+            )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
         return {"legalHold": hold}
 
     # ------------------------------------------------------------------
-    # R12 — Retention Policies & Bounded Global Retention GC
+    # R16-05 — Retention Policies & Bounded Global Retention GC
     # ------------------------------------------------------------------
 
     @router.get("/retention-policies")
     def list_retention_policies(s: S) -> dict[str, Any]:
+        _require_privacy_auth(get_db(), s)
         svc = _service()
         try:
             policies = svc.list_retention_policies(str(s.tenant_id))
@@ -319,8 +438,8 @@ def build_privacy_router(
         body: _UpsertRetentionPolicyRequest,
         s: S,
     ) -> dict[str, Any]:
-        svc = _service()
         _require_privacy_auth(get_db(), s, admin_only=True)
+        svc = _service()
         try:
             policy = svc.upsert_retention_policy(
                 str(s.tenant_id),

@@ -15,6 +15,7 @@ import logging
 import os
 import socket
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from aiagent_core import config, control, resources
@@ -23,11 +24,12 @@ from aiagent_core import telemetry as core_telemetry
 from aiagent_core.db import Database
 from aiagent_core.logging import log, setup
 from aiagent_core.migrate import check_compatible
-from aiagent_core.queue import Job, QueuePort, RunJobPointerV1
+from aiagent_core.queue import Job, QueuePort
 from aiagent_core.recovery_observability import ObservabilityCostTracer, RestoreIncarnationFence
 from aiagent_core.resources import ResourceExhaustedError, ResourceGovernor
 from aiagent_core.rpc import RpcClient
 from aiagent_core.service import Lifecycle
+from aiagent_domain.generated import RunJobPointerV1
 from pydantic import ValidationError
 
 from .adapter import DeepAgentsRuntime, SegmentOutcome
@@ -71,6 +73,10 @@ class RuntimeWorker:
         self._pipeline_cls = (PipelineStep, PipelineCheckpoint, SandboxToolPipeline)
         self._goal_reconcile_interval_s = 15.0
         self._next_goal_reconcile_mono = 0.0
+        self._privacy_maintenance_interval_s = float(os.environ.get("AIAGENT_PRIVACY_MAINTENANCE_INTERVAL_S", "60"))
+        self._next_privacy_maintenance_mono = 0.0
+        raw_blob_root = os.environ.get("AIAGENT_PRIVACY_BLOB_ROOT", "").strip()
+        self._privacy_blob_root: Path | None = Path(raw_blob_root) if raw_blob_root else None
 
     async def _maybe_reconcile_goals(self, *, force: bool = False) -> int:
         import time
@@ -91,12 +97,52 @@ class RuntimeWorker:
             )
             return 0
 
+    def run_scheduled_privacy_maintenance(
+        self,
+        *,
+        blob_root: Path | None = None,
+        batch_limit: int = 500,
+        max_items: int = 20,
+    ) -> dict[str, int]:
+        """Process queued/expired DSAR exports, partial/retryable erasures, and opt-in retention GC (R16-05)."""
+        from aiagent_core.privacy import PrivacyService
+
+        svc = PrivacyService(self.db)
+        return svc.run_scheduled_maintenance(
+            worker_id=self.worker_id,
+            blob_root=blob_root if blob_root is not None else self._privacy_blob_root,
+            resource_governor=self.governor,
+            batch_limit=batch_limit,
+            max_items=max_items,
+        )
+
+    async def _maybe_run_privacy_maintenance(self, *, force: bool = False) -> dict[str, int]:
+        import time
+
+        now_m = time.monotonic()
+        if not force and now_m < self._next_privacy_maintenance_mono:
+            return {"dsarProcessed": 0, "erasureResumed": 0, "retentionGcRuns": 0, "errors": 0}
+        self._next_privacy_maintenance_mono = now_m + self._privacy_maintenance_interval_s
+        try:
+            return await asyncio.to_thread(self.run_scheduled_privacy_maintenance)
+        except Exception as exc:
+            log(
+                logger,
+                logging.WARNING,
+                "periodic privacy maintenance failed",
+                worker=self.worker_id,
+                exc=type(exc).__name__,
+            )
+            return {"dsarProcessed": 0, "erasureResumed": 0, "retentionGcRuns": 0, "errors": 1}
+
     # ------------------------------------------------------------------ main loop
     async def run(self, stopping: asyncio.Event, *, max_jobs: int | None = None, idle_exit: bool = False) -> int:
         done = 0
         await self._maybe_reconcile_goals(force=True)
+        await self._maybe_run_privacy_maintenance(force=True)
         while not stopping.is_set():
             await self._maybe_reconcile_goals(force=False)
+            await self._maybe_run_privacy_maintenance(force=False)
             recycle, reason = self.governor.should_recycle()
             if recycle:
                 self.recycle_reason = reason

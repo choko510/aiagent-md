@@ -46,6 +46,7 @@ pub use chat::{
     VirtualWindow, VirtualizerState, estimate_message_height,
 };
 pub use client_theme::ExtensionRenderPhaseTiming;
+pub use client_ui_model::SettingsSectionId;
 pub use compatibility::{
     CascadeDisableImpact, CompatibilityDiagnostic, CompatibilityEngine, CompositionContext,
     CompositionPlan, ConflictCategory, DiagnosticSeverity, ExtensionCandidate,

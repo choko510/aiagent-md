@@ -67,8 +67,9 @@ pub use remote_devices::{
 };
 
 pub use privacy::{
-    DsarExportViewState, ErasureWorkflowState, LegalHoldItemViewModel, MAX_RETENTION_DAYS,
-    MIN_RETENTION_DAYS, PrivacyActionIntent, PrivacyBadgeTone, PrivacyControlViewModel,
-    PrivacyJobItemViewModel, PrivacyViewModelState, PrivacyWorkflowError,
-    RetentionPolicyItemViewModel,
+    DsarExportViewState, ERASURE_CONFIRMATION_PHRASE, ErasurePreviewInput, ErasureWorkflowState,
+    LegalHoldItemViewModel, MAX_RETENTION_DAYS, MIN_RETENTION_DAYS, PRIVACY_ADMIN_GATE_MESSAGE,
+    PrivacyActionIntent, PrivacyBadgeTone, PrivacyControlViewModel, PrivacyJobItemViewModel,
+    PrivacyViewModelState, PrivacyWorkflowError, RetentionPolicyItemViewModel,
+    render_privacy_settings_section_html,
 };

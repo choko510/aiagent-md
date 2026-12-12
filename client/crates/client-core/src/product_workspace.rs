@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::navigation::PrimarySection;
+use client_ui_model::SettingsSectionId;
 
 /// Sub-tabs of the unified Console workspace (1:1 parity with retired Classic React Console).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -509,6 +510,7 @@ pub fn migrate_legacy_safestart_json(raw_json: &str) -> Option<SafeStartState> {
 pub struct LegacyUrlRoute {
     pub section: Option<PrimarySection>,
     pub workspace_tab: Option<WorkspaceTab>,
+    pub settings_section: Option<SettingsSectionId>,
     pub console_sub_tab: Option<ConsoleSubTab>,
     pub chat_id: Option<String>,
     pub space_id: Option<String>,
@@ -552,7 +554,11 @@ pub fn parse_legacy_url_query(query: &str) -> LegacyUrlRoute {
                 }
             }
             "tab" => {
-                if let Some(wt) = WorkspaceTab::parse(&val) {
+                if val.trim().eq_ignore_ascii_case("privacy") {
+                    route.workspace_tab = Some(WorkspaceTab::Settings);
+                    route.settings_section = Some(SettingsSectionId::Privacy);
+                    route.section = Some(PrimarySection::Console);
+                } else if let Some(wt) = WorkspaceTab::parse(&val) {
                     route.workspace_tab = Some(wt);
                     route.section = Some(match wt {
                         WorkspaceTab::Marketplace | WorkspaceTab::Installed => {
@@ -562,6 +568,17 @@ pub fn parse_legacy_url_query(query: &str) -> LegacyUrlRoute {
                         | WorkspaceTab::Settings
                         | WorkspaceTab::Multimodal => PrimarySection::Console,
                     });
+                }
+            }
+            "section" => {
+                if let Some(sec) = SettingsSectionId::parse(&val) {
+                    route.settings_section = Some(sec);
+                    if route.workspace_tab.is_none() {
+                        route.workspace_tab = Some(WorkspaceTab::Settings);
+                    }
+                    if route.section.is_none() {
+                        route.section = Some(PrimarySection::Console);
+                    }
                 }
             }
             "sub" => {
@@ -1276,6 +1293,8 @@ pub struct DevDesignCandidateItem {
 #[derive(Debug, Clone, Default)]
 pub struct ProductWorkspaceState {
     pub active_tab: WorkspaceTab,
+    pub active_settings_section: SettingsSectionId,
+    pub privacy_admin: bool,
     pub active_console_sub_tab: ConsoleSubTab,
     /// Monotonic generation bumped on tab switch, purge, or logout to fence stale async responses.
     pub active_request_generation: u64,
@@ -1397,6 +1416,23 @@ impl ProductWorkspaceState {
         self.active_request_generation
     }
 
+    /// Switches directly to the Settings tab and selects the requested built-in section.
+    pub fn open_settings_section(&mut self, section: SettingsSectionId) {
+        self.active_tab = WorkspaceTab::Settings;
+        self.active_settings_section = section;
+        self.bump_request_generation();
+    }
+
+    /// Navigates directly to Settings -> Privacy & Data Lifecycle (`R16-08`).
+    pub fn open_privacy_settings(&mut self) {
+        self.open_settings_section(SettingsSectionId::Privacy);
+    }
+
+    /// Updates whether the active session has privacy admin/compliance privileges.
+    pub fn set_privacy_admin(&mut self, is_admin: bool) {
+        self.privacy_admin = is_admin;
+    }
+
     /// Purges all tenant-scoped workspace data on logout or account/workspace switch,
     /// preserving only local Safe-Start recovery markers and bumping the generation fence.
     pub fn purge(&mut self) {
@@ -1494,6 +1530,8 @@ impl ProductWorkspaceState {
         self.multimodal_artifact = None;
         self.multimodal_jobs.clear();
         self.multimodal_status_summary = None;
+        self.active_settings_section = SettingsSectionId::General;
+        self.privacy_admin = false;
         self.safe_start.emergency_stopped = false;
     }
 

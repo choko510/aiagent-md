@@ -1,10 +1,12 @@
-//! Renderer-agnostic ViewModel state & action machine for CAMP-K Phase K2
+//! Renderer-agnostic ViewModel state & action machine for CAMP-K Phase K2 / R16
 //! Privacy Lifecycle Controls (`/v1/privacy/*`).
 //!
 //! Enforces a strict two-step erasure workflow (preview -> explicit irreversibility
-//! acknowledgment -> confirm with server-issued one-time token) so no UI target
-//! (`egui`, Web WASM, Android, iOS) can ever trigger a one-click destructive delete.
+//! acknowledgment + confirmation phrase -> confirm with server-issued one-time token)
+//! so no UI target (`egui`, Web WASM, Android, iOS) can ever trigger a one-click
+//! destructive delete.
 
+use crate::markdown::escape_html;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -13,6 +15,12 @@ use std::fmt;
 pub const MIN_RETENTION_DAYS: u32 = 1;
 /// Maximum allowed retention period in days (matches backend `privacy_retention_policies`).
 pub const MAX_RETENTION_DAYS: u32 = 3650;
+/// Explicit confirmation phrase required alongside irreversibility acknowledgment before
+/// confirming permanent erasure.
+pub const ERASURE_CONFIRMATION_PHRASE: &str = "ERASE";
+/// Explanation displayed to non-admin `member` users when admin privacy controls are gated.
+pub const PRIVACY_ADMIN_GATE_MESSAGE: &str =
+    "Admin or compliance role required to modify retention policies, manage legal holds, or trigger retention GC.";
 
 /// Visual badge tone for privacy job & legal hold indicators across platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,8 +55,9 @@ impl PrivacyJobItemViewModel {
         match status {
             "completed" => PrivacyBadgeTone::Success,
             "previewed" | "queued" | "running" => PrivacyBadgeTone::Info,
-            "blocked_legal_hold" => PrivacyBadgeTone::Warning,
+            "blocked_legal_hold" | "partial" => PrivacyBadgeTone::Warning,
             "failed" => PrivacyBadgeTone::Danger,
+            "cancelled" => PrivacyBadgeTone::Neutral,
             _ => PrivacyBadgeTone::Neutral,
         }
     }
@@ -78,7 +87,39 @@ pub struct RetentionPolicyItemViewModel {
     pub updated_at: Option<String>,
 }
 
-/// DSAR export workflow state.
+/// Structured input for [`PrivacyViewModelState::apply_erasure_preview`].
+///
+/// Manual `Debug` redacts `confirm_token` so one-time erasure tokens never leak into logs.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErasurePreviewInput {
+    pub job_id: String,
+    pub subject_type: String,
+    pub subject_id: String,
+    pub blocked_by_legal_hold: bool,
+    pub blocking_hold_ids: Vec<String>,
+    pub confirm_token: Option<String>,
+    pub estimated_counts: BTreeMap<String, u64>,
+}
+
+impl fmt::Debug for ErasurePreviewInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ErasurePreviewInput")
+            .field("job_id", &self.job_id)
+            .field("subject_type", &self.subject_type)
+            .field("subject_id", &self.subject_id)
+            .field("blocked_by_legal_hold", &self.blocked_by_legal_hold)
+            .field("blocking_hold_ids", &self.blocking_hold_ids)
+            .field(
+                "confirm_token",
+                &self.confirm_token.as_ref().map(|_| "<REDACTED>"),
+            )
+            .field("estimated_counts", &self.estimated_counts)
+            .finish()
+    }
+}
+
+/// DSAR export workflow state (supports async `queued`/`running`, `cancelled`, and `completed`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", tag = "state")]
 pub enum DsarExportViewState {
@@ -88,18 +129,27 @@ pub enum DsarExportViewState {
         subject_type: String,
         subject_id: String,
     },
+    InProgress {
+        job_id: String,
+        status: String,
+        progress_pct: Option<u8>,
+        cancelable: bool,
+    },
     Ready {
         job_id: String,
         status: String,
         bundle_sha256: Option<String>,
         download_url: Option<String>,
     },
+    Cancelled {
+        job_id: String,
+    },
     Failed {
         error: String,
     },
 }
 
-/// Two-step erasure preview + explicit confirmation state machine.
+/// Two-step erasure preview + explicit confirmation + durable partial/retry state machine.
 ///
 /// Manual `Debug` redacts `confirm_token` when in `AwaitingExplicitConfirmation`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,9 +175,16 @@ pub enum ErasureWorkflowState {
         estimated_counts: BTreeMap<String, u64>,
         total_estimated_records: u64,
         acknowledged_irreversible: bool,
+        confirmation_text: String,
     },
     Confirming {
         job_id: String,
+    },
+    PartialFailure {
+        job_id: String,
+        completed_summary: String,
+        failed_stores: Vec<String>,
+        retryable: bool,
     },
     Completed {
         job_id: String,
@@ -171,6 +228,7 @@ impl fmt::Debug for ErasureWorkflowState {
                 estimated_counts,
                 total_estimated_records,
                 acknowledged_irreversible,
+                confirmation_text,
             } => f
                 .debug_struct("AwaitingExplicitConfirmation")
                 .field("job_id", job_id)
@@ -180,10 +238,23 @@ impl fmt::Debug for ErasureWorkflowState {
                 .field("estimated_counts", estimated_counts)
                 .field("total_estimated_records", total_estimated_records)
                 .field("acknowledged_irreversible", acknowledged_irreversible)
+                .field("confirmation_text", confirmation_text)
                 .finish(),
             Self::Confirming { job_id } => {
                 f.debug_struct("Confirming").field("job_id", job_id).finish()
             }
+            Self::PartialFailure {
+                job_id,
+                completed_summary,
+                failed_stores,
+                retryable,
+            } => f
+                .debug_struct("PartialFailure")
+                .field("job_id", job_id)
+                .field("completed_summary", completed_summary)
+                .field("failed_stores", failed_stores)
+                .field("retryable", retryable)
+                .finish(),
             Self::Completed {
                 job_id,
                 receipt_summary,
@@ -210,6 +281,13 @@ pub enum PrivacyActionIntent {
         subject_type: String,
         subject_id: String,
     },
+    CancelDsarExport {
+        job_id: String,
+    },
+    DownloadDsarExport {
+        job_id: String,
+        download_url: String,
+    },
     PreviewErasure {
         subject_type: String,
         subject_id: String,
@@ -219,10 +297,24 @@ pub enum PrivacyActionIntent {
         job_id: String,
         confirm_token: String,
     },
+    RetryErasure {
+        job_id: String,
+    },
     UpdateRetentionPolicy {
         data_category: String,
         retention_days: u32,
         enabled: bool,
+    },
+    PlaceLegalHold {
+        subject_type: String,
+        subject_id: String,
+        reason: String,
+    },
+    ReleaseLegalHold {
+        hold_id: String,
+    },
+    TriggerRetentionGc {
+        batch_limit: Option<u32>,
     },
 }
 
@@ -237,6 +329,18 @@ impl fmt::Debug for PrivacyActionIntent {
                 .debug_struct("TriggerDsarExport")
                 .field("subject_type", subject_type)
                 .field("subject_id", subject_id)
+                .finish(),
+            Self::CancelDsarExport { job_id } => f
+                .debug_struct("CancelDsarExport")
+                .field("job_id", job_id)
+                .finish(),
+            Self::DownloadDsarExport {
+                job_id,
+                download_url,
+            } => f
+                .debug_struct("DownloadDsarExport")
+                .field("job_id", job_id)
+                .field("download_url", download_url)
                 .finish(),
             Self::PreviewErasure {
                 subject_type,
@@ -256,6 +360,10 @@ impl fmt::Debug for PrivacyActionIntent {
                 .field("job_id", job_id)
                 .field("confirm_token", &"<REDACTED>")
                 .finish(),
+            Self::RetryErasure { job_id } => f
+                .debug_struct("RetryErasure")
+                .field("job_id", job_id)
+                .finish(),
             Self::UpdateRetentionPolicy {
                 data_category,
                 retention_days,
@@ -265,6 +373,24 @@ impl fmt::Debug for PrivacyActionIntent {
                 .field("data_category", data_category)
                 .field("retention_days", retention_days)
                 .field("enabled", enabled)
+                .finish(),
+            Self::PlaceLegalHold {
+                subject_type,
+                subject_id,
+                reason,
+            } => f
+                .debug_struct("PlaceLegalHold")
+                .field("subject_type", subject_type)
+                .field("subject_id", subject_id)
+                .field("reason", reason)
+                .finish(),
+            Self::ReleaseLegalHold { hold_id } => f
+                .debug_struct("ReleaseLegalHold")
+                .field("hold_id", hold_id)
+                .finish(),
+            Self::TriggerRetentionGc { batch_limit } => f
+                .debug_struct("TriggerRetentionGc")
+                .field("batch_limit", batch_limit)
                 .finish(),
         }
     }
@@ -276,8 +402,15 @@ impl fmt::Debug for PrivacyActionIntent {
 pub enum PrivacyWorkflowError {
     EmptySubjectId,
     EmptyDataCategory,
+    EmptyReason,
+    EmptyHoldId,
+    AdminRoleRequired,
+    DsarNotCancelable,
+    DsarNotReadyForDownload,
     PreviewRequiredBeforeConfirm,
     ExplicitAcknowledgmentRequired,
+    ConfirmationTextMismatch { expected: String },
+    ErasureNotRetryable,
     BlockedByActiveLegalHold { blocking_hold_ids: Vec<String> },
     InvalidRetentionDays { requested: u32, min: u32, max: u32 },
 }
@@ -288,18 +421,27 @@ pub enum PrivacyWorkflowError {
 pub struct PrivacyViewModelState {
     pub loading: bool,
     pub error_banner: Option<String>,
+    /// True only when the authenticated caller holds an admin/compliance privacy role.
+    /// Defaults to `false` (fail-closed) so `member` users never see admin mutations enabled.
+    pub is_privacy_admin: bool,
     pub jobs: Vec<PrivacyJobItemViewModel>,
     pub legal_holds: Vec<LegalHoldItemViewModel>,
     pub retention_policies: Vec<RetentionPolicyItemViewModel>,
     pub dsar_export: DsarExportViewState,
     pub erasure: ErasureWorkflowState,
+    pub last_retention_gc_summary: Option<String>,
 }
 
 impl PrivacyViewModelState {
-    /// Creates an empty, idle privacy view model state.
+    /// Creates an empty, idle privacy view model state (non-admin by default).
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Sets whether the authenticated caller has privacy admin/compliance privileges.
+    pub fn set_privacy_admin(&mut self, is_admin: bool) {
+        self.is_privacy_admin = is_admin;
     }
 
     /// Replaces the displayed privacy jobs list.
@@ -338,6 +480,43 @@ impl PrivacyViewModelState {
         })
     }
 
+    /// Applies an async DSAR export progress update (`queued` or `running`).
+    pub fn apply_dsar_export_progress(
+        &mut self,
+        job_id: impl Into<String>,
+        status: impl Into<String>,
+        progress_pct: Option<u8>,
+        cancelable: bool,
+    ) {
+        self.dsar_export = DsarExportViewState::InProgress {
+            job_id: job_id.into(),
+            status: status.into(),
+            progress_pct: progress_pct.map(|pct| pct.min(100)),
+            cancelable,
+        };
+    }
+
+    /// Requests cancellation of an in-flight cancelable DSAR export job.
+    pub fn cancel_dsar_export(&mut self) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        match &self.dsar_export {
+            DsarExportViewState::InProgress {
+                job_id,
+                cancelable: true,
+                ..
+            } => Ok(PrivacyActionIntent::CancelDsarExport {
+                job_id: job_id.clone(),
+            }),
+            _ => Err(PrivacyWorkflowError::DsarNotCancelable),
+        }
+    }
+
+    /// Applies a cancelled DSAR export state.
+    pub fn apply_dsar_export_cancelled(&mut self, job_id: impl Into<String>) {
+        self.dsar_export = DsarExportViewState::Cancelled {
+            job_id: job_id.into(),
+        };
+    }
+
     /// Applies a successful DSAR export response.
     pub fn apply_dsar_export_ready(
         &mut self,
@@ -352,6 +531,28 @@ impl PrivacyViewModelState {
             bundle_sha256,
             download_url,
         };
+    }
+
+    /// Requests an authorized DSAR bundle download when the export job is completed and ready.
+    pub fn request_dsar_download(&self) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        match &self.dsar_export {
+            DsarExportViewState::Ready {
+                job_id,
+                download_url,
+                ..
+            } => {
+                let resolved_url = download_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_else(|| format!("/v1/privacy/dsar/{job_id}/download"));
+                Ok(PrivacyActionIntent::DownloadDsarExport {
+                    job_id: job_id.clone(),
+                    download_url: resolved_url,
+                })
+            }
+            _ => Err(PrivacyWorkflowError::DsarNotReadyForDownload),
+        }
     }
 
     /// Applies a failed DSAR export response.
@@ -384,52 +585,41 @@ impl PrivacyViewModelState {
         })
     }
 
-    /// Applies the server's erasure preview response.
+    /// Applies the server's erasure preview response from a structured [`ErasurePreviewInput`].
     ///
     /// Transitions to [`ErasureWorkflowState::PreviewBlockedByLegalHold`] whenever a legal hold
     /// blocks erasure, or [`ErasureWorkflowState::AwaitingExplicitConfirmation`] with
-    /// `acknowledged_irreversible = false` when a valid one-time `confirm_token` is present.
-    pub fn apply_erasure_preview(
-        &mut self,
-        job_id: impl Into<String>,
-        subject_type: impl Into<String>,
-        subject_id: impl Into<String>,
-        blocked_by_legal_hold: bool,
-        blocking_hold_ids: Vec<String>,
-        confirm_token: Option<String>,
-        estimated_counts: BTreeMap<String, u64>,
-    ) {
-        let job_id = job_id.into();
-        let subject_type = subject_type.into();
-        let subject_id = subject_id.into();
-
-        if blocked_by_legal_hold || !blocking_hold_ids.is_empty() {
+    /// `acknowledged_irreversible = false` and empty `confirmation_text` when a valid one-time
+    /// `confirm_token` is present.
+    pub fn apply_erasure_preview(&mut self, input: ErasurePreviewInput) {
+        if input.blocked_by_legal_hold || !input.blocking_hold_ids.is_empty() {
             self.erasure = ErasureWorkflowState::PreviewBlockedByLegalHold {
-                job_id,
-                subject_type,
-                subject_id,
-                blocking_hold_ids,
+                job_id: input.job_id,
+                subject_type: input.subject_type,
+                subject_id: input.subject_id,
+                blocking_hold_ids: input.blocking_hold_ids,
             };
             return;
         }
 
-        let Some(token) = confirm_token.filter(|t| !t.trim().is_empty()) else {
+        let Some(token) = input.confirm_token.filter(|t| !t.trim().is_empty()) else {
             self.erasure = ErasureWorkflowState::Failed {
-                job_id: Some(job_id),
+                job_id: Some(input.job_id),
                 error: "Server preview did not issue a confirmation token".to_owned(),
             };
             return;
         };
 
-        let total_estimated_records = estimated_counts.values().copied().sum();
+        let total_estimated_records = input.estimated_counts.values().copied().sum();
         self.erasure = ErasureWorkflowState::AwaitingExplicitConfirmation {
-            job_id,
-            subject_type,
-            subject_id,
+            job_id: input.job_id,
+            subject_type: input.subject_type,
+            subject_id: input.subject_id,
             confirm_token: token,
-            estimated_counts,
+            estimated_counts: input.estimated_counts,
             total_estimated_records,
             acknowledged_irreversible: false,
+            confirmation_text: String::new(),
         };
     }
 
@@ -455,38 +645,74 @@ impl PrivacyViewModelState {
         }
     }
 
-    /// Step 2b of two-step erasure: emits [`PrivacyActionIntent::ConfirmErasure`] ONLY if:
-    /// 1. A server preview succeeded and issued a one-time `confirm_token`,
-    /// 2. The user explicitly acknowledged irreversibility (`acknowledged_irreversible == true`), and
-    /// 3. No active legal hold in local state blocks the target subject.
-    pub fn confirm_erasure(&mut self) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
-        let (job_id, subject_type, subject_id, confirm_token, acknowledged) = match &self.erasure {
+    /// Step 2b of two-step erasure: updates the explicit confirmation text (`ERASE` or preview token).
+    pub fn set_erasure_confirmation_text(
+        &mut self,
+        text: impl Into<String>,
+    ) -> Result<(), PrivacyWorkflowError> {
+        match &mut self.erasure {
             ErasureWorkflowState::AwaitingExplicitConfirmation {
-                job_id,
-                subject_type,
-                subject_id,
-                confirm_token,
-                acknowledged_irreversible,
-                ..
-            } => (
-                job_id.clone(),
-                subject_type.clone(),
-                subject_id.clone(),
-                confirm_token.clone(),
-                *acknowledged_irreversible,
-            ),
+                confirmation_text, ..
+            } => {
+                *confirmation_text = text.into();
+                Ok(())
+            }
             ErasureWorkflowState::PreviewBlockedByLegalHold {
                 blocking_hold_ids, ..
-            } => {
-                return Err(PrivacyWorkflowError::BlockedByActiveLegalHold {
-                    blocking_hold_ids: blocking_hold_ids.clone(),
-                });
-            }
-            _ => return Err(PrivacyWorkflowError::PreviewRequiredBeforeConfirm),
-        };
+            } => Err(PrivacyWorkflowError::BlockedByActiveLegalHold {
+                blocking_hold_ids: blocking_hold_ids.clone(),
+            }),
+            _ => Err(PrivacyWorkflowError::PreviewRequiredBeforeConfirm),
+        }
+    }
+
+    fn confirmation_text_matches(confirmation_text: &str, confirm_token: &str) -> bool {
+        let trimmed = confirmation_text.trim();
+        trimmed == ERASURE_CONFIRMATION_PHRASE || (!trimmed.is_empty() && trimmed == confirm_token)
+    }
+
+    /// Step 2c of two-step erasure: emits [`PrivacyActionIntent::ConfirmErasure`] ONLY if:
+    /// 1. A server preview succeeded and issued a one-time `confirm_token`,
+    /// 2. The user explicitly acknowledged irreversibility (`acknowledged_irreversible == true`),
+    /// 3. The user entered the confirmation phrase (`ERASE`) or preview token, and
+    /// 4. No active legal hold in local state blocks the target subject.
+    pub fn confirm_erasure(&mut self) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        let (job_id, subject_type, subject_id, confirm_token, acknowledged, confirmation_text) =
+            match &self.erasure {
+                ErasureWorkflowState::AwaitingExplicitConfirmation {
+                    job_id,
+                    subject_type,
+                    subject_id,
+                    confirm_token,
+                    acknowledged_irreversible,
+                    confirmation_text,
+                    ..
+                } => (
+                    job_id.clone(),
+                    subject_type.clone(),
+                    subject_id.clone(),
+                    confirm_token.clone(),
+                    *acknowledged_irreversible,
+                    confirmation_text.clone(),
+                ),
+                ErasureWorkflowState::PreviewBlockedByLegalHold {
+                    blocking_hold_ids, ..
+                } => {
+                    return Err(PrivacyWorkflowError::BlockedByActiveLegalHold {
+                        blocking_hold_ids: blocking_hold_ids.clone(),
+                    });
+                }
+                _ => return Err(PrivacyWorkflowError::PreviewRequiredBeforeConfirm),
+            };
 
         if !acknowledged {
             return Err(PrivacyWorkflowError::ExplicitAcknowledgmentRequired);
+        }
+
+        if !Self::confirmation_text_matches(&confirmation_text, &confirm_token) {
+            return Err(PrivacyWorkflowError::ConfirmationTextMismatch {
+                expected: ERASURE_CONFIRMATION_PHRASE.to_owned(),
+            });
         }
 
         let matching_active_holds: Vec<String> = self
@@ -521,6 +747,39 @@ impl PrivacyViewModelState {
         })
     }
 
+    /// Applies a durable partial erasure failure (e.g. DB deleted, blob unlink failed) with
+    /// optional retry capability.
+    pub fn apply_erasure_partial(
+        &mut self,
+        job_id: impl Into<String>,
+        completed_summary: impl Into<String>,
+        failed_stores: Vec<String>,
+        retryable: bool,
+    ) {
+        self.erasure = ErasureWorkflowState::PartialFailure {
+            job_id: job_id.into(),
+            completed_summary: completed_summary.into(),
+            failed_stores,
+            retryable,
+        };
+    }
+
+    /// Retries a durable partial erasure job when `retryable == true`.
+    pub fn retry_erasure(&mut self) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        let job_id = match &self.erasure {
+            ErasureWorkflowState::PartialFailure {
+                job_id,
+                retryable: true,
+                ..
+            } => job_id.clone(),
+            _ => return Err(PrivacyWorkflowError::ErasureNotRetryable),
+        };
+        self.erasure = ErasureWorkflowState::Confirming {
+            job_id: job_id.clone(),
+        };
+        Ok(PrivacyActionIntent::RetryErasure { job_id })
+    }
+
     /// Cancels an in-progress erasure preview/confirmation and discards any pending token.
     pub fn cancel_erasure(&mut self) {
         self.erasure = ErasureWorkflowState::Idle;
@@ -546,13 +805,16 @@ impl PrivacyViewModelState {
         };
     }
 
-    /// Validates and emits an intent to update retention days for a governed data category.
+    /// Validates and emits an admin-gated intent to update retention days for a governed data category.
     pub fn request_retention_policy_update(
         &self,
         data_category: impl Into<String>,
         retention_days: u32,
         enabled: bool,
     ) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        if !self.is_privacy_admin {
+            return Err(PrivacyWorkflowError::AdminRoleRequired);
+        }
         let data_category = data_category.into();
         if data_category.trim().is_empty() {
             return Err(PrivacyWorkflowError::EmptyDataCategory);
@@ -584,6 +846,63 @@ impl PrivacyViewModelState {
         }
     }
 
+    /// Validates and emits an admin-gated intent to place a legal hold.
+    pub fn request_place_legal_hold(
+        &self,
+        subject_type: impl Into<String>,
+        subject_id: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        if !self.is_privacy_admin {
+            return Err(PrivacyWorkflowError::AdminRoleRequired);
+        }
+        let subject_type = subject_type.into();
+        let subject_id = subject_id.into();
+        let reason = reason.into();
+        if subject_id.trim().is_empty() {
+            return Err(PrivacyWorkflowError::EmptySubjectId);
+        }
+        if reason.trim().is_empty() {
+            return Err(PrivacyWorkflowError::EmptyReason);
+        }
+        Ok(PrivacyActionIntent::PlaceLegalHold {
+            subject_type,
+            subject_id,
+            reason,
+        })
+    }
+
+    /// Validates and emits an admin-gated intent to release an active legal hold.
+    pub fn request_release_legal_hold(
+        &self,
+        hold_id: impl Into<String>,
+    ) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        if !self.is_privacy_admin {
+            return Err(PrivacyWorkflowError::AdminRoleRequired);
+        }
+        let hold_id = hold_id.into();
+        if hold_id.trim().is_empty() {
+            return Err(PrivacyWorkflowError::EmptyHoldId);
+        }
+        Ok(PrivacyActionIntent::ReleaseLegalHold { hold_id })
+    }
+
+    /// Validates and emits an admin-gated intent to trigger bounded global retention GC.
+    pub fn request_retention_gc(
+        &self,
+        batch_limit: Option<u32>,
+    ) -> Result<PrivacyActionIntent, PrivacyWorkflowError> {
+        if !self.is_privacy_admin {
+            return Err(PrivacyWorkflowError::AdminRoleRequired);
+        }
+        Ok(PrivacyActionIntent::TriggerRetentionGc { batch_limit })
+    }
+
+    /// Records the latest retention GC run summary for display in Settings.
+    pub fn apply_retention_gc_summary(&mut self, summary: impl Into<String>) {
+        self.last_retention_gc_summary = Some(summary.into());
+    }
+
     /// Projects the current state into a render-ready [`PrivacyControlViewModel`].
     #[must_use]
     pub fn project(&self) -> PrivacyControlViewModel {
@@ -599,23 +918,65 @@ impl PrivacyViewModelState {
             .filter(|j| j.status == "blocked_legal_hold")
             .count();
 
-        let (can_request_erasure_preview, can_acknowledge_erasure, can_confirm_erasure, can_cancel_erasure) =
-            match &self.erasure {
-                ErasureWorkflowState::Idle
-                | ErasureWorkflowState::Completed { .. }
-                | ErasureWorkflowState::Failed { .. } => (true, false, false, false),
-                ErasureWorkflowState::PreviewLoading { .. } => (false, false, false, true),
-                ErasureWorkflowState::PreviewBlockedByLegalHold { .. } => (true, false, false, true),
-                ErasureWorkflowState::AwaitingExplicitConfirmation {
-                    acknowledged_irreversible,
-                    ..
-                } => (false, true, *acknowledged_irreversible, true),
-                ErasureWorkflowState::Confirming { .. } => (false, false, false, false),
-            };
+        let can_cancel_dsar = matches!(
+            &self.dsar_export,
+            DsarExportViewState::InProgress {
+                cancelable: true,
+                ..
+            }
+        );
+        let can_download_dsar = matches!(&self.dsar_export, DsarExportViewState::Ready { .. });
+
+        let (
+            can_request_erasure_preview,
+            can_acknowledge_erasure,
+            erasure_confirmation_phrase_matched,
+            can_confirm_erasure,
+            can_retry_erasure,
+            can_cancel_erasure,
+        ) = match &self.erasure {
+            ErasureWorkflowState::Idle
+            | ErasureWorkflowState::Completed { .. }
+            | ErasureWorkflowState::Failed { .. } => (true, false, false, false, false, false),
+            ErasureWorkflowState::PreviewLoading { .. } => {
+                (false, false, false, false, false, true)
+            }
+            ErasureWorkflowState::PreviewBlockedByLegalHold { .. } => {
+                (true, false, false, false, false, true)
+            }
+            ErasureWorkflowState::AwaitingExplicitConfirmation {
+                acknowledged_irreversible,
+                confirmation_text,
+                confirm_token,
+                ..
+            } => {
+                let phrase_ok = Self::confirmation_text_matches(confirmation_text, confirm_token);
+                (
+                    false,
+                    true,
+                    phrase_ok,
+                    *acknowledged_irreversible && phrase_ok,
+                    false,
+                    true,
+                )
+            }
+            ErasureWorkflowState::Confirming { .. } => (false, false, false, false, false, false),
+            ErasureWorkflowState::PartialFailure { retryable, .. } => {
+                (true, false, false, false, *retryable, true)
+            }
+        };
+
+        let admin_gate_reason = if self.is_privacy_admin {
+            None
+        } else {
+            Some(PRIVACY_ADMIN_GATE_MESSAGE.to_owned())
+        };
 
         PrivacyControlViewModel {
             loading: self.loading,
             error_banner: self.error_banner.clone(),
+            is_privacy_admin: self.is_privacy_admin,
+            admin_gate_reason,
             jobs: self.jobs.clone(),
             legal_holds: self.legal_holds.clone(),
             retention_policies: self.retention_policies.clone(),
@@ -624,11 +985,16 @@ impl PrivacyViewModelState {
             pending_job_count,
             blocked_job_count,
             dsar_export: self.dsar_export.clone(),
+            can_cancel_dsar,
+            can_download_dsar,
             erasure: self.erasure.clone(),
             can_request_erasure_preview,
             can_acknowledge_erasure,
+            erasure_confirmation_phrase_matched,
             can_confirm_erasure,
+            can_retry_erasure,
             can_cancel_erasure,
+            last_retention_gc_summary: self.last_retention_gc_summary.clone(),
         }
     }
 }
@@ -639,6 +1005,8 @@ impl PrivacyViewModelState {
 pub struct PrivacyControlViewModel {
     pub loading: bool,
     pub error_banner: Option<String>,
+    pub is_privacy_admin: bool,
+    pub admin_gate_reason: Option<String>,
     pub jobs: Vec<PrivacyJobItemViewModel>,
     pub legal_holds: Vec<LegalHoldItemViewModel>,
     pub retention_policies: Vec<RetentionPolicyItemViewModel>,
@@ -647,9 +1015,292 @@ pub struct PrivacyControlViewModel {
     pub pending_job_count: usize,
     pub blocked_job_count: usize,
     pub dsar_export: DsarExportViewState,
+    pub can_cancel_dsar: bool,
+    pub can_download_dsar: bool,
     pub erasure: ErasureWorkflowState,
     pub can_request_erasure_preview: bool,
     pub can_acknowledge_erasure: bool,
+    pub erasure_confirmation_phrase_matched: bool,
     pub can_confirm_erasure: bool,
+    pub can_retry_erasure: bool,
     pub can_cancel_erasure: bool,
+    pub last_retention_gc_summary: Option<String>,
+}
+
+/// Renders a strict-CSP, zero-React HTML fragment for the Settings -> Privacy section
+/// shared by Rust/WASM Web and Mobile WebView shells.
+#[must_use]
+pub fn render_privacy_settings_section_html(vm: &PrivacyControlViewModel) -> String {
+    let mut out = String::from(
+        "<section id=\"v8-settings-privacy\" data-settings-section=\"privacy\" aria-label=\"Privacy and Data Lifecycle\">",
+    );
+    out.push_str(
+        "<div class=\"v8-toolbar\">\
+           <h3>Privacy &amp; Data Lifecycle</h3>\
+           <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"refresh\">Refresh Privacy Status</button>\
+         </div>",
+    );
+
+    if let Some(err) = &vm.error_banner {
+        out.push_str(&format!(
+            "<p class=\"v8-error\" role=\"alert\">{}</p>",
+            escape_html(err)
+        ));
+    }
+
+    // 1. DSAR Export
+    out.push_str("<div class=\"v8-card\" data-privacy-panel=\"dsar\"><h4>DSAR Data Export</h4>");
+    out.push_str(
+        "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"dsar-export\">Request Data Export</button>",
+    );
+    match &vm.dsar_export {
+        DsarExportViewState::Idle => {
+            out.push_str("<p class=\"v8-muted\">No active export job.</p>");
+        }
+        DsarExportViewState::Submitting {
+            subject_type,
+            subject_id,
+        } => {
+            out.push_str(&format!(
+                "<p>Submitting DSAR export for {}: {}...</p>",
+                escape_html(subject_type),
+                escape_html(subject_id)
+            ));
+        }
+        DsarExportViewState::InProgress {
+            job_id,
+            status,
+            progress_pct,
+            cancelable,
+        } => {
+            let pct = progress_pct
+                .map(|p| format!(" ({p}%)"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "<p data-dsar-status=\"{}\">Job {}: {}{pct}</p>",
+                escape_html(status),
+                escape_html(job_id),
+                escape_html(status),
+            ));
+            if *cancelable {
+                out.push_str(&format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"dsar-cancel\" data-job-id=\"{}\">Cancel Export</button>",
+                    escape_html(job_id)
+                ));
+            }
+        }
+        DsarExportViewState::Ready {
+            job_id,
+            status,
+            bundle_sha256,
+            download_url,
+        } => {
+            let href = download_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("/v1/privacy/dsar/{job_id}/download"));
+            out.push_str(&format!(
+                "<p data-dsar-status=\"{}\">Export {} ready ({})</p>",
+                escape_html(status),
+                escape_html(job_id),
+                escape_html(status),
+            ));
+            if let Some(sha) = bundle_sha256 {
+                out.push_str(&format!(
+                    "<p class=\"v8-muted\">SHA-256: <code>{}</code></p>",
+                    escape_html(sha)
+                ));
+            }
+            out.push_str(&format!(
+                "<a class=\"v8-btn\" data-privacy-action=\"dsar-download\" data-job-id=\"{}\" href=\"{}\">Download Authorized Export</a>",
+                escape_html(job_id),
+                escape_html(&href),
+            ));
+        }
+        DsarExportViewState::Cancelled { job_id } => {
+            out.push_str(&format!(
+                "<p data-dsar-status=\"cancelled\">Export {} cancelled.</p>",
+                escape_html(job_id)
+            ));
+        }
+        DsarExportViewState::Failed { error } => {
+            out.push_str(&format!(
+                "<p class=\"v8-error\">Export failed: {}</p>",
+                escape_html(error)
+            ));
+        }
+    }
+    out.push_str("</div>");
+
+    // 2. Two-Step Erasure
+    out.push_str("<div class=\"v8-card\" data-privacy-panel=\"erasure\"><h4>Two-Step Data Erasure</h4>");
+    if vm.can_request_erasure_preview {
+        out.push_str(
+            "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-preview\">Preview Erasure</button>",
+        );
+    }
+    match &vm.erasure {
+        ErasureWorkflowState::Idle => {
+            out.push_str("<p class=\"v8-muted\">Run a non-destructive preview before erasing data.</p>");
+        }
+        ErasureWorkflowState::PreviewLoading {
+            subject_type,
+            subject_id,
+        } => {
+            out.push_str(&format!(
+                "<p>Loading erasure preview for {}: {}...</p>",
+                escape_html(subject_type),
+                escape_html(subject_id)
+            ));
+        }
+        ErasureWorkflowState::PreviewBlockedByLegalHold {
+            job_id,
+            blocking_hold_ids,
+            ..
+        } => {
+            out.push_str(&format!(
+                "<p class=\"v8-warn\" data-erasure-state=\"blocked_legal_hold\">Erasure preview {} is blocked by active legal holds: {}</p>",
+                escape_html(job_id),
+                escape_html(&blocking_hold_ids.join(", "))
+            ));
+        }
+        ErasureWorkflowState::AwaitingExplicitConfirmation {
+            job_id,
+            estimated_counts,
+            total_estimated_records,
+            acknowledged_irreversible,
+            ..
+        } => {
+            out.push_str(&format!(
+                "<p>Preview {} estimates <strong>{total_estimated_records}</strong> record(s) for permanent erasure:</p><ul>",
+                escape_html(job_id)
+            ));
+            for (cat, count) in estimated_counts {
+                out.push_str(&format!("<li>{}: {count}</li>", escape_html(cat)));
+            }
+            let checked = if *acknowledged_irreversible {
+                " checked"
+            } else {
+                ""
+            };
+            let disabled = if vm.can_confirm_erasure {
+                ""
+            } else {
+                " disabled"
+            };
+            out.push_str(&format!(
+                "</ul>\
+                 <label><input type=\"checkbox\" data-privacy-action=\"erasure-ack\"{checked}> I understand this erasure is irreversible</label>\
+                 <input type=\"text\" data-privacy-input=\"erasure-phrase\" placeholder=\"Type {ERASURE_CONFIRMATION_PHRASE} to confirm\">\
+                 <button type=\"button\" class=\"v8-btn v8-danger\" data-privacy-action=\"erasure-confirm\"{disabled}>Confirm Permanent Erasure</button>\
+                 <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-cancel\">Cancel</button>"
+            ));
+        }
+        ErasureWorkflowState::Confirming { job_id } => {
+            out.push_str(&format!(
+                "<p>Executing erasure job {}...</p>",
+                escape_html(job_id)
+            ));
+        }
+        ErasureWorkflowState::PartialFailure {
+            job_id,
+            completed_summary,
+            failed_stores,
+            retryable,
+        } => {
+            out.push_str(&format!(
+                "<p class=\"v8-warn\" data-erasure-state=\"partial\">Erasure {} partially completed ({}). Failed stores: {}</p>",
+                escape_html(job_id),
+                escape_html(completed_summary),
+                escape_html(&failed_stores.join(", "))
+            ));
+            if *retryable {
+                out.push_str(&format!(
+                    "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"erasure-retry\" data-job-id=\"{}\">Retry Failed Stores</button>",
+                    escape_html(job_id)
+                ));
+            }
+        }
+        ErasureWorkflowState::Completed {
+            job_id,
+            receipt_summary,
+        } => {
+            out.push_str(&format!(
+                "<p data-erasure-state=\"completed\">Erasure {} completed: {}</p>",
+                escape_html(job_id),
+                escape_html(receipt_summary)
+            ));
+        }
+        ErasureWorkflowState::Failed { error, .. } => {
+            out.push_str(&format!(
+                "<p class=\"v8-error\">Erasure failed: {}</p>",
+                escape_html(error)
+            ));
+        }
+    }
+    out.push_str("</div>");
+
+    // 3. Retention Policies
+    out.push_str("<div class=\"v8-card\" data-privacy-panel=\"retention\"><h4>Retention Policies</h4>");
+    if let Some(reason) = &vm.admin_gate_reason {
+        out.push_str(&format!(
+            "<p class=\"v8-muted\" data-privacy-admin-gate=\"true\">{}</p>",
+            escape_html(reason)
+        ));
+    }
+    if vm.retention_policies.is_empty() {
+        out.push_str("<p class=\"v8-muted\">No retention policies loaded.</p>");
+    } else {
+        out.push_str("<ul>");
+        let disabled = if vm.is_privacy_admin { "" } else { " disabled" };
+        for pol in &vm.retention_policies {
+            let state_str = if pol.enabled { "enabled" } else { "disabled" };
+            out.push_str(&format!(
+                "<li data-retention-category=\"{}\"><strong>{}</strong>: {} days ({state_str}) \
+                 <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"retention-update\" data-category=\"{}\"{disabled}>Update</button></li>",
+                escape_html(&pol.data_category),
+                escape_html(&pol.data_category),
+                pol.retention_days,
+                escape_html(&pol.data_category),
+            ));
+        }
+        out.push_str("</ul>");
+    }
+    out.push_str("</div>");
+
+    // 4. Role-Aware Admin Controls (Legal Holds + Retention GC)
+    if vm.is_privacy_admin {
+        out.push_str("<div class=\"v8-card\" data-privacy-panel=\"admin\"><h4>Admin Controls: Legal Holds &amp; Retention GC</h4>");
+        out.push_str(
+            "<button type=\"button\" class=\"v8-btn\" data-privacy-action=\"legal-hold-place\">Place Legal Hold</button>\
+             <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"retention-gc-run\">Run Retention GC</button>",
+        );
+        if let Some(summary) = &vm.last_retention_gc_summary {
+            out.push_str(&format!("<p>{}</p>", escape_html(summary)));
+        }
+        out.push_str("<ul>");
+        for hold in &vm.legal_holds {
+            let status = if hold.active { "active" } else { "released" };
+            let release_btn = if hold.active {
+                format!(
+                    " <button type=\"button\" class=\"v8-btn\" data-privacy-action=\"legal-hold-release\" data-hold-id=\"{}\">Release</button>",
+                    escape_html(&hold.id)
+                )
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "<li data-hold-id=\"{}\">{}: {} ({status}) — {}{release_btn}</li>",
+                escape_html(&hold.id),
+                escape_html(&hold.subject_type),
+                escape_html(&hold.subject_id),
+                escape_html(&hold.reason),
+            ));
+        }
+        out.push_str("</ul></div>");
+    }
+
+    out.push_str("</section>");
+    out
 }

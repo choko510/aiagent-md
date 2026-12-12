@@ -7,5 +7,6 @@ license.workspace = true
 [dependencies]
 client-ui-model = { path = "../client-ui-model" }
 client-theme = { path = "../client-theme" }
+client-view-model = { path = "../client-view-model" }
 egui.workspace = true
 serde_json.workspace = true

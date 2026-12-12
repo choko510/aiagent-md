@@ -467,6 +467,53 @@ impl SlotId {
     }
 }
 
+/// Canonical built-in section key for the General / System Status Settings tab.
+pub const SETTINGS_SECTION_GENERAL: &str = "general";
+/// Canonical built-in section key for the Privacy & Data Lifecycle Settings tab (`R16-08`).
+pub const SETTINGS_SECTION_PRIVACY: &str = "privacy";
+
+/// Built-in sections rendered inside the unified Rust client Settings screen
+/// (hosted alongside `SlotId::SettingsSections` extension contributions).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsSectionId {
+    #[default]
+    General,
+    Privacy,
+}
+
+impl SettingsSectionId {
+    #[must_use]
+    pub const fn all() -> &'static [Self] {
+        &[Self::General, Self::Privacy]
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "general" | "status" | "system" => Some(Self::General),
+            "privacy" | "dsar" | "erasure" | "retention" => Some(Self::Privacy),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::General => SETTINGS_SECTION_GENERAL,
+            Self::Privacy => SETTINGS_SECTION_PRIVACY,
+        }
+    }
+
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General & System Status",
+            Self::Privacy => "Privacy & Data Lifecycle",
+        }
+    }
+}
+
 /// Classifies a slot identifier string. Protected/reserved prefixes fail closed as
 /// `SPOOFED_PROTECTED_CONTROL`; unknown slots fail closed as `INVALID_SURFACE_META`.
 pub fn classify_slot_id(slot: &str) -> Result<(SlotId, SlotKind), RejectCode> {

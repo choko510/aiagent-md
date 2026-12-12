@@ -576,6 +576,7 @@ pub const ROUTE_PRIVACY_DSAR_EXPORT: &str = "/v1/privacy/dsar/export";
 pub const ROUTE_PRIVACY_ERASURE_PREVIEW: &str = "/v1/privacy/erasure/preview";
 pub const ROUTE_PRIVACY_LEGAL_HOLDS: &str = "/v1/privacy/legal-holds";
 pub const ROUTE_PRIVACY_RETENTION_POLICIES: &str = "/v1/privacy/retention-policies";
+pub const ROUTE_PRIVACY_RETENTION_GC_RUN: &str = "/v1/privacy/retention-gc/run";
 
 pub fn route_privacy_job(job_id: &str) -> Result<String, &'static str> {
     Ok(format!(
@@ -584,9 +585,30 @@ pub fn route_privacy_job(job_id: &str) -> Result<String, &'static str> {
     ))
 }
 
+pub fn route_privacy_dsar_cancel(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "/v1/privacy/dsar/{}/cancel",
+        validate_segment(job_id)?
+    ))
+}
+
+pub fn route_privacy_dsar_download(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "/v1/privacy/dsar/{}/download",
+        validate_segment(job_id)?
+    ))
+}
+
 pub fn route_privacy_erasure_confirm(job_id: &str) -> Result<String, &'static str> {
     Ok(format!(
         "/v1/privacy/erasure/{}/confirm",
+        validate_segment(job_id)?
+    ))
+}
+
+pub fn route_privacy_erasure_retry(job_id: &str) -> Result<String, &'static str> {
+    Ok(format!(
+        "/v1/privacy/erasure/{}/retry",
         validate_segment(job_id)?
     ))
 }

@@ -1,52 +1,61 @@
-# Rust Client Privacy Lifecycle Transport & ViewModel Verification (`SPEC-GAP-0105`, R13)
+# Rust Client Privacy Lifecycle UI Reachability & Clippy Root-Cause Fix (`CAMP-K` / `R16-08`, `R16-10`)
 
 - **Branch**: `integration/privacy-lifecycle-k2`
-- **Commit**: `264d51fc99badf6867713efaedf0fc7dc6fafe72`
-- **Modified / Added Files** (strictly additive, zero modifications to existing desktop/mobile/WASM renderers):
-  - `client/crates/client-transport/src/privacy.rs` (342 lines)
-  - `client/crates/client-transport/src/routes.rs` (+29 lines)
-  - `client/crates/client-transport/src/product_http.rs` (+130 lines)
-  - `client/crates/client-transport/src/lib.rs` (+15 lines)
-  - `client/crates/client-transport/tests/privacy_transport_tests.rs` (395 lines)
-  - `client/crates/client-view-model/src/privacy.rs` (655 lines)
-  - `client/crates/client-view-model/src/lib.rs` (+8 lines)
-  - `client/crates/client-view-model/tests/privacy_viewmodel_tests.rs` (248 lines)
+- **Scope**: Strictly additive unified Rust client changes across `client-transport`, `client-ui-model`, `client-core`, `client-view-model`, and `client-render-egui` (zero React, zero legacy Tauri revival, zero modifications to out-of-scope app crates).
 
-## 1. PR #173 Compatibility & Legacy Architecture Guardrails
+## 1. R16-10 — Rust/WASM Clippy Root-Cause Fix (`clippy::too_many_arguments`)
 
-- **Strictly Additive**: Zero existing public types, routes, or `ProductClient` methods from PR #173 (`integration/unified-rust-client`) or PR #177 (`integration/universal-connectivity`) were altered or removed.
-- **Zero React / Legacy Tauri Revival**: Confirmed zero files added or touched under legacy React web apps or `src-tauri/`. All DTOs and ViewModel state machines are pure `serde`/`std` Rust compatible with `x86_64`, `wasm32-unknown-unknown`, `aarch64-apple-ios`, and Android.
-- **Secret Redaction in `Debug`**: Manual `fmt::Debug` implementations on `ErasurePreviewResponse`, `ErasureConfirmRequest`, `ErasureWorkflowState`, and `PrivacyActionIntent` redact `confirm_token` as `"<REDACTED>"` so one-time erasure tokens cannot leak into logs or crash dumps.
+- **Root Cause**: `PrivacyViewModelState::apply_erasure_preview` in `client/crates/client-view-model/src/privacy.rs` previously accepted 8 positional arguments (`&mut self` + 7 parameters), failing `cargo clippy -- -D warnings` on both native and `wasm32-unknown-unknown` targets.
+- **Fix (no `#[allow(...)]` suppression)**:
+  - Introduced structured `ErasurePreviewInput` in `client/crates/client-view-model/src/privacy.rs` (exported from `client_view_model`) with a manual `fmt::Debug` implementation that redacts `confirm_token` as `"<REDACTED>"`.
+  - Refactored `PrivacyViewModelState::apply_erasure_preview(&mut self, input: ErasurePreviewInput)` to take 2 arguments and updated all callers and tests in `client/crates/client-view-model/tests/privacy_viewmodel_tests.rs` and `client/crates/client-render-egui/tests/privacy_settings_render_tests.rs`.
 
-## 2. Two-Step Erasure Enforcement in `client-view-model`
+## 2. R16-08 — Unified Settings Screen Privacy UI Reachability & Crate Wiring
 
-`PrivacyViewModelState` enforces an irreversible two-step confirmation state machine:
-1. `request_erasure_preview()` transitions `Idle -> PreviewLoading` and emits `PrivacyActionIntent::PreviewErasure`.
-2. `apply_erasure_preview()` transitions to `PreviewBlockedByLegalHold` if `blocked_by_legal_hold || !blocking_hold_ids.is_empty()`, or to `AwaitingExplicitConfirmation { acknowledged_irreversible: false, .. }` only when a non-empty `confirm_token` is supplied.
-3. `confirm_erasure()` **rejects** one-click confirmation with:
-   - `PrivacyWorkflowError::PreviewRequiredBeforeConfirm` if no preview exists,
-   - `PrivacyWorkflowError::ExplicitAcknowledgmentRequired` until `set_erasure_irreversible_acknowledged(true)` is called,
-   - `PrivacyWorkflowError::BlockedByActiveLegalHold` if a matching user/workspace/tenant hold is active in local state.
-4. `ProductClient::confirm_privacy_erasure()` additionally rejects invalid `job_id` path segments and empty `confirm_token` fail-closed before issuing any HTTP request.
+### Settings UI Reachability Paths
+- **In-App Settings Navigation**: `WorkspaceTab::Settings` -> Settings section switcher (`render_settings_section_bar` in `client-render-egui`) -> `SettingsSectionId::Privacy` (`"Privacy & Data Lifecycle"`), wired into `ProductWorkspaceState::active_settings_section` (`open_settings_section(SettingsSectionId::Privacy)` / `open_privacy_settings()`).
+- **Direct URL / Deep-Link Routes** (`client_core::parse_legacy_url_query`):
+  - `?tab=settings&section=privacy` -> `WorkspaceTab::Settings` + `SettingsSectionId::Privacy`
+  - `?tab=privacy` -> `WorkspaceTab::Settings` + `SettingsSectionId::Privacy`
+  - `?section=dsar` / `?section=erasure` / `?section=retention` -> `WorkspaceTab::Settings` + `SettingsSectionId::Privacy`
+- **Cross-Platform Rendering**:
+  - **Desktop / egui**: `client_render_egui::{render_settings_section_bar, SettingsPrivacyPanel, SettingsPrivacyDraft, SettingsPrivacyEvents}` renders directly inside the existing `egui` + `ProtectedShellInvariants` Settings layout.
+  - **Web WASM & Mobile WebView**: `client_view_model::render_privacy_settings_section_html(&PrivacyControlViewModel)` renders a strict-CSP (zero inline `style=`, zero `<script>`), XSS-escaped HTML fragment for `#v8-settings-privacy` (`data-settings-section="privacy"`).
 
-## 3. Verified Rust Test Results
+### Crate-by-Crate Wiring
+1. **`client-transport`**:
+   - `src/routes.rs`: added `ROUTE_PRIVACY_RETENTION_GC_RUN`, `route_privacy_dsar_cancel`, `route_privacy_dsar_download`, and `route_privacy_erasure_retry` (all path-traversal validated).
+   - `src/privacy.rs`: added `PrivacyJobStatus::{Partial, Cancelled}`, `PrivacyJobDetailResponse`, `DsarCancelResponse`, `DsarDownloadResponse`, `ReleaseLegalHoldResponse`, `RunRetentionGcRequest`, `RunRetentionGcResponse`, `progress_pct`/`cancelable` on `DsarExportResponse`, `active_legal_holds` on `ErasurePreviewResponse`, `retryable`/`failed_stores`/`blocked_by_legal_hold` on `ErasureConfirmResponse`, and `#[serde(alias = "inventory")]` on `PrivacyInventoryResponse::categories`.
+   - `src/product_http.rs`: added `get_privacy_job`, `cancel_dsar_export`, `download_dsar_export`, `retry_privacy_erasure`, `release_privacy_legal_hold`, and `run_privacy_retention_gc` on `ProductClient`.
+2. **`client-ui-model`**:
+   - `src/v2.rs` & `src/lib.rs`: added `SettingsSectionId::{General, Privacy}`, `SETTINGS_SECTION_GENERAL`, and `SETTINGS_SECTION_PRIVACY` alongside `SlotId::SettingsSections`.
+3. **`client-core`**:
+   - `src/product_workspace.rs` & `src/lib.rs`: added `active_settings_section: SettingsSectionId` and fail-closed `privacy_admin: bool` on `ProductWorkspaceState`, `open_settings_section`/`open_privacy_settings`/`set_privacy_admin` helpers, URL query routing in `parse_legacy_url_query`, and fail-closed reset in `ProductWorkspaceState::purge()`.
+4. **`client-view-model`**:
+   - `src/privacy.rs` & `src/lib.rs`:
+     - **DSAR Export**: `DsarExportViewState::{Idle, Submitting, InProgress, Ready, Cancelled, Failed}`, `apply_dsar_export_progress`, `cancel_dsar_export`, `apply_dsar_export_cancelled`, `request_dsar_download`, and projected `can_cancel_dsar` / `can_download_dsar`.
+     - **Two-Step Erasure**: requires preview (`ErasurePreviewInput`) -> explicit irreversibility checkbox (`set_erasure_irreversible_acknowledged(true)`) + explicit confirmation phrase (`set_erasure_confirmation_text("ERASE")` or preview token) before `can_confirm_erasure` becomes `true`; supports `ErasureWorkflowState::PartialFailure` with `apply_erasure_partial` and `retry_erasure` (`can_retry_erasure`), plus `Completed` receipt display.
+     - **Retention Policies & Role-Aware Admin Controls**: fail-closed `is_privacy_admin: bool` (default `false`); gates `request_retention_policy_update`, `request_place_legal_hold`, `request_release_legal_hold`, and `request_retention_gc` with `PrivacyWorkflowError::AdminRoleRequired` for non-admin `member` users and surfaces `PRIVACY_ADMIN_GATE_MESSAGE`.
+5. **`client-render-egui`**:
+   - `src/privacy_settings.rs` & `src/lib.rs`: `render_settings_section_bar` and `SettingsPrivacyPanel::render` exposing DSAR export/progress/cancel/download, two-step erasure preview/hold-block/ack+phrase-gate/confirm/partial-retry/receipt, retention policies (read-only for members, editable for admins), and role-aware Admin Controls (Legal Hold list/place/release + Retention GC trigger hidden/gated with explanation for non-admin `member` users).
 
-- `cargo test -p client-transport --test privacy_transport_tests`: **4 passed, 0 failed** (`0.04s`)
-  - `erasure_preview_and_confirm_redact_confirm_token_in_debug`
-  - `privacy_dtos_roundtrip_camel_and_snake_case_payloads`
-  - `privacy_routes_match_v1_contract_and_reject_traversal`
-  - `product_client_executes_privacy_lifecycle_endpoints_and_fail_closes_invalid_writes`
-- `cargo test -p client-view-model --test privacy_viewmodel_tests`: **3 passed, 0 failed** (`0.00s`)
-  - `erasure_preview_blocked_by_legal_hold_cannot_be_confirmed`
-  - `privacy_view_model_projects_jobs_active_holds_dsar_and_retention_updates`
-  - `two_step_erasure_forbids_one_click_confirm_and_requires_explicit_acknowledgment`
+## 3. Verified Command & Test Results
 
-## 4. Independent Review Findings (Blocking Before K2 Draft PR)
+All commands run with `CARGO_TARGET_DIR=/tmp/cargo-target-campk CARGO_PROFILE_DEV_DEBUG=0`:
 
-- **`K2-REV-001` (P1 — Blocking)**: `client-transport` DTOs do not match the live FastAPI `/v1/privacy/*` JSON envelopes:
-  - `POST /v1/privacy/dsar/export` returns `{jobId, job, receipt, bundle, bundleSha256}` (no top-level `status`/`subjectType`/`subjectId`), whereas `DsarExportResponse` requires top-level `status`, `subject_type`, `subject_id`.
-  - `POST /v1/privacy/erasure/preview` nests `subjectType`/`subjectId`/`matchingCounts` under `preview` and returns `activeLegalHolds` objects, whereas `ErasurePreviewResponse` requires top-level `subject_type`/`subject_id` and expects `blockingHoldIds`/`estimatedCounts`.
-  - `POST /v1/privacy/legal-holds` wraps the object in `{"legalHold": {...}}`, whereas `create_privacy_legal_hold()` deserializes directly into `LegalHoldSummary`.
-  - `PUT /v1/privacy/retention-policies` wraps the object in `{"retentionPolicy": {...}}`, whereas `update_privacy_retention_policy()` deserializes directly into `RetentionPolicySummary`.
-  - `GET /v1/privacy/inventory` returns `{"tenantId": ..., "inventory": [...]}`, whereas `PrivacyInventoryResponse` expects `categories`.
-- **`K2-REV-006` (P3 — Non-blocking)**: `ProductClient` omits helper methods for `POST /v1/privacy/legal-holds/{hold_id}/release` and `POST /v1/privacy/retention-gc/run`.
+- **Native Unit & Integration Tests**:
+  `cargo test -q -p client-transport -p client-view-model -p client-ui-model -p client-core -p client-render-egui --manifest-path client/Cargo.toml`
+  - **PASS** (201 passed, 0 failed across all 5 crates, including):
+    - `client-transport`: `privacy_transport_tests` (5 passed: routes/traversal, DTO roundtrips, secret redaction, HTTP lifecycle, R16 async DSAR cancel/download + partial erasure retry + legal hold release + retention GC)
+    - `client-view-model`: `privacy_viewmodel_tests` (3 passed: two-step erasure ack + `ERASE` phrase + partial retry, legal hold block, async DSAR cancel/download + role-aware admin gating + strict-CSP HTML)
+    - `client-core`: `privacy_settings_tests` (1 passed: `SettingsSectionId::Privacy` navigation, `?tab=settings&section=privacy` / `?tab=privacy` / `?section=dsar` routing, fail-closed `purge()`)
+    - `client-render-egui`: `privacy_settings_render_tests` (2 passed: headless egui role gating for `member` vs `admin`, two-step erasure confirm button enablement gate & partial retry rendering)
+- **Native Clippy (`-D warnings`)**:
+  `cargo clippy -p client-transport -p client-view-model -p client-ui-model -p client-core -p client-render-egui --all-targets --manifest-path client/Cargo.toml -- -D warnings`
+  - **PASS** (0 warnings, exit code 0)
+- **WASM Clippy (`-D warnings`)**:
+  `cargo clippy --target wasm32-unknown-unknown -p client-app-web -p client-mobile-shell --manifest-path client/Cargo.toml -- -D warnings`
+  - **PASS** (0 warnings, exit code 0)
+- **Desktop Compatibility Check**:
+  `cargo check -p client-app-desktop --manifest-path client/Cargo.toml`
+  - **PASS** (0 errors, exit code 0)
