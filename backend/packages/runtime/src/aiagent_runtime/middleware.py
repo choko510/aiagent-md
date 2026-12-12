@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -44,7 +45,7 @@ class MiddlewareContext:
     metadata: dict[str, Any] = field(default_factory=dict)
     goal_revision: int = 1
     lease_epoch: int = 0
-    allowed_tools: frozenset[str] = frozenset()
+    allowed_tools: frozenset[str] | None = None
     forbidden_tools: frozenset[str] = frozenset()
     approval_required: bool = False
     approval_granted: bool = False
@@ -80,7 +81,7 @@ class RuntimeHookExtension(Protocol):
 
 @dataclass(frozen=True)
 class HookRegistration:
-    """Declarative registration record binding a RuntimeHookExtension to a MiddlewareChain."""
+    """Declarative registration record binding a RuntimeHookExtension to a MiddlewareChain (R16-07)."""
 
     hook_id: str
     extension: RuntimeHookExtension
@@ -88,13 +89,18 @@ class HookRegistration:
     priority: int = 50
     enabled: bool = True
     source: str = "extension"
+    timeout_s: float = 2.0
+    fail_closed: bool = True
+    revoked: bool = False
+    authority_scope: str = "tenant"
 
 
 class _HookMiddlewareAdapter:
-    """Internal fail-closed adapter that runs a HookRegistration inside MiddlewareChain."""
+    """Internal fail-closed adapter with timeout, error isolation, and revocation for RuntimeHookExtension (R16-07)."""
 
     def __init__(self, registration: HookRegistration) -> None:
         self.registration = registration
+        self._revoked = bool(registration.revoked)
 
     @property
     def name(self) -> str:
@@ -104,13 +110,42 @@ class _HookMiddlewareAdapter:
     def priority(self) -> int:
         return self.registration.priority
 
+    def revoke(self) -> None:
+        self._revoked = True
+
     async def handle(self, ctx: MiddlewareContext) -> MiddlewareDecision:
+        if self._revoked or self.registration.revoked:
+            return MiddlewareDecision(
+                allow=False,
+                middleware_name=self.name,
+                reason=f"hook {self.registration.hook_id!r} is revoked",
+            )
         if not self.registration.enabled:
             return MiddlewareDecision(allow=True, middleware_name=self.name)
         effective_phases = self.registration.phases or self.registration.extension.phases
         if effective_phases and ctx.phase not in effective_phases:
             return MiddlewareDecision(allow=True, middleware_name=self.name)
-        return await self.registration.extension.on_phase(ctx)
+        try:
+            return await asyncio.wait_for(
+                self.registration.extension.on_phase(ctx),
+                timeout=max(0.05, float(self.registration.timeout_s)),
+            )
+        except TimeoutError:
+            if self.registration.fail_closed:
+                return MiddlewareDecision(
+                    allow=False,
+                    middleware_name=self.name,
+                    reason=f"hook {self.registration.hook_id!r} timed out after {self.registration.timeout_s}s",
+                )
+            return MiddlewareDecision(allow=True, middleware_name=self.name, reason="hook_timeout_fail_open")
+        except Exception as exc:
+            if self.registration.fail_closed:
+                return MiddlewareDecision(
+                    allow=False,
+                    middleware_name=self.name,
+                    reason=f"hook {self.registration.hook_id!r} failed: {type(exc).__name__}",
+                )
+            return MiddlewareDecision(allow=True, middleware_name=self.name, reason=f"hook_error:{type(exc).__name__}")
 
 
 class RunFenceMiddleware:
@@ -190,7 +225,7 @@ class PolicyGuardMiddleware:
                 middleware_name=self.name,
                 reason=f"tool {ctx.tool_name!r} is not in allowed_tools",
             )
-        if ctx.allowed_tools and ctx.tool_name not in ctx.allowed_tools:
+        if ctx.allowed_tools is not None and ctx.tool_name not in ctx.allowed_tools:
             return MiddlewareDecision(
                 allow=False,
                 middleware_name=self.name,
@@ -313,6 +348,29 @@ class MiddlewareChain:
         self._hooks[reg.hook_id] = reg
         self.register(_HookMiddlewareAdapter(reg))
         return reg
+
+    def revoke_hook(self, hook_id: str) -> bool:
+        """Revoke a registered hook in place so it stays in the chain and fails closed (R16-07)."""
+        reg = self._hooks.get(hook_id)
+        if reg is None:
+            return False
+        self._hooks[hook_id] = HookRegistration(
+            hook_id=reg.hook_id,
+            extension=reg.extension,
+            phases=reg.phases,
+            priority=reg.priority,
+            enabled=reg.enabled,
+            source=reg.source,
+            timeout_s=reg.timeout_s,
+            fail_closed=reg.fail_closed,
+            revoked=True,
+            authority_scope=reg.authority_scope,
+        )
+        target_name = f"hook:{hook_id}"
+        for mw in self._middlewares:
+            if isinstance(mw, _HookMiddlewareAdapter) and mw.name == target_name:
+                mw.revoke()
+        return True
 
     def unregister_hook(self, hook_id: str) -> bool:
         if hook_id not in self._hooks:

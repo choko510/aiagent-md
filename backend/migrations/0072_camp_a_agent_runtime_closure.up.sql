@@ -19,13 +19,14 @@ CREATE TABLE IF NOT EXISTS agent.task_goal_specs (
     acceptance_criteria_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(acceptance_criteria_json) = 'array'),
     hard_constraints_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(hard_constraints_json) = 'array'),
     soft_preferences_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(soft_preferences_json) = 'array'),
-    allowed_tools_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(allowed_tools_json) = 'array'),
+    allowed_tools_json jsonb DEFAULT NULL CHECK (allowed_tools_json IS NULL OR jsonb_typeof(allowed_tools_json) = 'array'),
     forbidden_actions_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(forbidden_actions_json) = 'array'),
     budget_micro_usd bigint CHECK (budget_micro_usd IS NULL OR budget_micro_usd >= 0),
     deadline_at timestamptz,
     required_approvals_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(required_approvals_json) = 'array'),
     evidence_requirements_json jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(evidence_requirements_json) = 'array'),
-    source text NOT NULL DEFAULT 'user' CHECK (source IN ('user', 'steer')),
+    source text NOT NULL DEFAULT 'user' CHECK (source IN ('user', 'steer', 'delegation')),
+    parent_authority_json jsonb CHECK (parent_authority_json IS NULL OR jsonb_typeof(parent_authority_json) = 'object'),
     immutable_sha256 char(64) NOT NULL CHECK (immutable_sha256 ~ '^[0-9a-f]{64}$'),
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, task_id, goal_revision),
@@ -36,9 +37,22 @@ CREATE TABLE IF NOT EXISTS agent.task_goal_specs (
 CREATE INDEX IF NOT EXISTS idx_task_goal_specs_task_rev
     ON agent.task_goal_specs (tenant_id, task_id, goal_revision DESC);
 
+CREATE OR REPLACE FUNCTION agent.forbid_mutation_unless_privacy_erasure()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF TG_OP = 'DELETE' AND current_setting('aiagent.privacy_erasure', true) = '1' THEN
+        RETURN OLD;
+    END IF;
+    RAISE EXCEPTION 'append-only table % cannot be modified', TG_TABLE_NAME
+        USING ERRCODE = '55000';
+END;
+$$;
+
 CREATE TRIGGER task_goal_specs_append_only
     BEFORE UPDATE OR DELETE ON agent.task_goal_specs
-    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation();
+    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation_unless_privacy_erasure();
 
 -- ------------------------------------------------------------------ 2. R2/R8 Execution Plans & Loop Guard
 CREATE TABLE IF NOT EXISTS agent.run_execution_plans (
@@ -93,7 +107,7 @@ CREATE INDEX IF NOT EXISTS idx_run_verifications_run
 
 CREATE TRIGGER run_verifications_append_only
     BEFORE UPDATE OR DELETE ON agent.run_verifications
-    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation();
+    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation_unless_privacy_erasure();
 
 -- ------------------------------------------------------------------ 4. R5 Subagent Delegations
 CREATE TABLE IF NOT EXISTS agent.subagent_delegations (
@@ -202,7 +216,7 @@ ALTER TABLE agent.control_command_receipts ENABLE ROW LEVEL SECURITY;
 ALTER TABLE agent.control_command_receipts FORCE ROW LEVEL SECURITY;
 
 CREATE POLICY task_goal_specs_tenant_iso ON agent.task_goal_specs
-    TO aiagent_api, aiagent_runtime, aiagent_model_gateway, aiagent_tool_gateway, aiagent_ops
+    TO aiagent_api, aiagent_runtime, aiagent_model_gateway, aiagent_tool_gateway, aiagent_relay, aiagent_ops
     USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
     WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
 
@@ -231,7 +245,8 @@ CREATE POLICY control_command_receipts_tenant_iso ON agent.control_command_recei
     USING (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid)
     WITH CHECK (tenant_id = nullif(current_setting('aiagent.tenant_id', true), '')::uuid);
 
-GRANT SELECT, INSERT ON agent.task_goal_specs TO aiagent_api, aiagent_runtime, aiagent_ops;
+GRANT SELECT, INSERT ON agent.task_goal_specs TO aiagent_api, aiagent_runtime, aiagent_relay, aiagent_ops;
+GRANT DELETE ON agent.task_goal_specs, agent.run_execution_plans, agent.run_verifications, agent.subagent_delegations, agent.sandbox_pipeline_runs, agent.control_command_receipts TO aiagent_api, aiagent_ops;
 GRANT SELECT ON agent.task_goal_specs TO aiagent_model_gateway, aiagent_tool_gateway;
 
 GRANT SELECT, INSERT, UPDATE ON agent.run_execution_plans TO aiagent_runtime, aiagent_ops;
@@ -253,7 +268,7 @@ GRANT SELECT ON agent.control_command_receipts TO aiagent_runtime;
 
 CREATE TRIGGER control_command_receipts_append_only
     BEFORE UPDATE OR DELETE ON agent.control_command_receipts
-    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation();
+    FOR EACH ROW EXECUTE FUNCTION agent.forbid_mutation_unless_privacy_erasure();
 
 -- Narrow metadata-only read for ModelGateway structured compaction anchors (R7)
 GRANT SELECT (id, tenant_id, run_id, tool_key, decision_code, requested_at)

@@ -439,6 +439,7 @@ def _persist_task_goal_spec(
     exists = c.execute("SELECT to_regclass('agent.task_goal_specs') IS NOT NULL AS ok").fetchone()
     if exists is None or not bool(exists["ok"]):
         return
+    c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (tenant_id,))
     spec = goal_spec or {}
     objective = str(spec.get("objective") or goal_text).strip() or goal_text
     hard_constraints = [
@@ -446,7 +447,10 @@ def _persist_task_goal_spec(
     ]
     soft_preferences = [str(x).strip() for x in (spec.get("soft_preferences") or []) if str(x).strip()]
     acceptance_criteria = [str(x).strip() for x in (spec.get("acceptance_criteria") or []) if str(x).strip()]
-    allowed_tools = sorted({str(x).strip() for x in (spec.get("allowed_tools") or []) if str(x).strip()})
+    raw_allowed = spec.get("allowed_tools")
+    allowed_tools: list[str] | None = (
+        sorted({str(x).strip() for x in raw_allowed if str(x).strip()}) if raw_allowed is not None else None
+    )
     forbidden_actions = sorted(
         {str(x).strip() for x in (spec.get("forbidden_actions") or spec.get("forbidden_tools") or []) if str(x).strip()}
     )
@@ -490,7 +494,7 @@ def _persist_task_goal_spec(
             Jsonb(acceptance_criteria),
             Jsonb(hard_constraints),
             Jsonb(soft_preferences),
-            Jsonb(allowed_tools),
+            Jsonb(allowed_tools) if allowed_tools is not None else None,
             Jsonb(forbidden_actions),
             budget_micro_usd,
             deadline_at,
@@ -576,11 +580,21 @@ def _propagate_children_control(
                 " WHERE tenant_id=%s AND id=%s",
                 (target, tenant_id, ch["task_id"]),
             )
+            spend_row = c.execute(
+                "SELECT spend_micro_usd FROM agent.run_cost_settlement_summary(%s::uuid, %s::uuid)",
+                (tenant_id, ch["run_id"]),
+            ).fetchone()
+            child_spent = (
+                max(0, int(spend_row["spend_micro_usd"]))
+                if spend_row is not None and spend_row.get("spend_micro_usd") is not None
+                else 0
+            )
             c.execute(
                 "UPDATE agent.subagent_delegations SET status='cancelled', reserved_micro_usd=0,"
+                " spent_micro_usd=GREATEST(spent_micro_usd, %s),"
                 " updated_at=now(), settled_at=COALESCE(settled_at, now())"
                 " WHERE tenant_id=%s AND child_task_id=%s AND status NOT IN ('completed','failed','cancelled','budget_exceeded')",
-                (tenant_id, ch["task_id"]),
+                (child_spent, tenant_id, ch["task_id"]),
             )
             count += 1
         elif action == "pause":

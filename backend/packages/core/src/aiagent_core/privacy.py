@@ -317,7 +317,7 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         retention_supported=False,
         legal_hold_supported=True,
         restore_reappearance_prevention=False,
-        implemented_tables=("agent.task_goal_revisions", "agent.task_goal_specs"),
+        implemented_tables=("agent.task_goal_revisions",),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
         description="Append-only task goal prompt revisions (immutable execution ledger).",
     ),
@@ -338,11 +338,6 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
             "agent.runs",
             "agent.run_checkpoints",
             "agent.run_stream_chunks",
-            "agent.run_execution_plans",
-            "agent.run_verifications",
-            "agent.subagent_delegations",
-            "agent.sandbox_pipeline_runs",
-            "agent.control_command_receipts",
         ),
         secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
         description="Execution run state, checkpoints, usage counters, and stream chunks (append-only audit trace).",
@@ -690,6 +685,30 @@ PRIVACY_DATA_INVENTORY: tuple[PrivacyStoreDescriptor, ...] = (
         description="Security and administrative audit log entries (redacted on export, retained for compliance).",
     ),
     PrivacyStoreDescriptor(
+        store_id="pg_camp_a_runtime_state",
+        storage_kind="postgres",
+        location="agent.task_goal_specs",
+        category="runtime_state",
+        retention_class="operational_runtime",
+        exportable=True,
+        erasable=True,
+        export_mode="stream_jsonl",
+        erasure_mode="delete",
+        retention_supported=False,
+        legal_hold_supported=True,
+        restore_reappearance_prevention=True,
+        implemented_tables=(
+            "agent.task_goal_specs",
+            "agent.run_execution_plans",
+            "agent.run_verifications",
+            "agent.subagent_delegations",
+            "agent.sandbox_pipeline_runs",
+            "agent.control_command_receipts",
+        ),
+        secret_redaction_rule="scrub_keys_and_tokens",  # noqa: S106
+        description="CAMP-A Migration 0072 runtime state tables (goal specs, plans, verifications, delegations, pipelines, control receipts).",
+    ),
+    PrivacyStoreDescriptor(
         store_id="pg_privacy_jobs",
         storage_kind="postgres",
         location="agent.privacy_jobs",
@@ -737,6 +756,7 @@ DSAR_EXPORT_STORE_KEYS: dict[str, str] = {
     "pg_privacy_erasure_tombstones": "privacy_erasure_tombstones",
     "pg_audit_records": "audit_records",
     "pg_privacy_jobs": "privacy_jobs",
+    "pg_camp_a_runtime_state": "camp_a_runtime_state",
 }
 
 ERASABLE_STORE_IDS: frozenset[str] = frozenset(
@@ -748,6 +768,7 @@ ERASABLE_STORE_IDS: frozenset[str] = frozenset(
         "pg_mmi_artifacts",
         "pg_memory_records",
         "pg_memory_semantic_vectors",
+        "pg_camp_a_runtime_state",
         "blob_store_artifacts",
     }
 )
@@ -759,6 +780,7 @@ DB_ERASABLE_STORE_IDS: tuple[str, ...] = (
     "pg_mmi_artifacts",
     "pg_memory_records",
     "pg_memory_semantic_vectors",
+    "pg_camp_a_runtime_state",
 )
 RETAINED_WITH_JUSTIFICATION_STORE_IDS: tuple[str, ...] = tuple(
     entry.store_id for entry in PRIVACY_DATA_INVENTORY if entry.erasure_mode == "retain_with_justification"
@@ -2296,7 +2318,7 @@ class PrivacyService:
                        acceptance_criteria_json, hard_constraints_json, soft_preferences_json,
                        allowed_tools_json, forbidden_actions_json, budget_micro_usd,
                        deadline_at, required_approvals_json, evidence_requirements_json,
-                       source, immutable_sha256, created_at
+                       source, parent_authority_json, immutable_sha256, created_at
                 FROM agent.task_goal_specs
                 WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])
                 ORDER BY created_at ASC, goal_revision ASC
@@ -2305,7 +2327,7 @@ class PrivacyService:
                 batch_size=batch_size,
             ):
                 yield (
-                    "task_goal_revisions",
+                    "camp_a_runtime_state",
                     [{"record_kind": "task_goal_spec", **_scrub_secrets(dict(r))} for r in page],
                 )
 
@@ -2393,7 +2415,7 @@ class PrivacyService:
                     (tenant_id, tid_chunk),
                     batch_size=batch_size,
                 ):
-                    yield "runs", [{"record_kind": kind, **_scrub_secrets(dict(r))} for r in page]
+                    yield "camp_a_runtime_state", [{"record_kind": kind, **_scrub_secrets(dict(r))} for r in page]
 
         # 4. UI Messages & UI Notes (RLS requires aiagent.owner_user_id)
         owner_ids = self._resolve_owner_user_ids(conn, tenant_id, subject_type, subject_id)
@@ -3446,6 +3468,7 @@ class PrivacyService:
                 "mmi_artifacts": 0,
                 "memory_records": 0,
                 "memory_semantic_vectors": 0,
+                "pg_camp_a_runtime_state": 0,
             }
             storage_keys: list[str] = []
 
@@ -3523,6 +3546,57 @@ class PrivacyService:
                         (tid, o_id, t_id),
                     ).fetchone()
                     counts["memory_semantic_vectors"] += int(cur_row["cnt"]) if cur_row else 0
+
+            preview_task_ids = [str(r["id"]) for r in task_rows]
+            camp_a_preview_tables = (
+                "agent.task_goal_specs",
+                "agent.run_execution_plans",
+                "agent.run_verifications",
+                "agent.subagent_delegations",
+                "agent.sandbox_pipeline_runs",
+                "agent.control_command_receipts",
+            )
+            for tbl in camp_a_preview_tables:
+                if not _can_query_table(conn, tbl, "SELECT"):
+                    continue
+                if tbl == "agent.control_command_receipts":
+                    if preview_task_ids or stype == "user":
+                        if stype == "user" and preview_task_ids:
+                            c_row = conn.execute(
+                                f"SELECT count(*) AS cnt FROM {tbl}"
+                                " WHERE tenant_id = %s AND ("
+                                " target_id = ANY(%s::uuid[])"
+                                " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]))"
+                                " OR actor_user_id = %s)",
+                                (tid, preview_task_ids, tid, preview_task_ids, sid),
+                            ).fetchone()
+                        elif stype == "user":
+                            c_row = conn.execute(
+                                f"SELECT count(*) AS cnt FROM {tbl} WHERE tenant_id = %s AND actor_user_id = %s",
+                                (tid, sid),
+                            ).fetchone()
+                        else:
+                            c_row = conn.execute(
+                                f"SELECT count(*) AS cnt FROM {tbl}"
+                                " WHERE tenant_id = %s AND ("
+                                " target_id = ANY(%s::uuid[])"
+                                " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])))",
+                                (tid, preview_task_ids, tid, preview_task_ids),
+                            ).fetchone()
+                        counts["pg_camp_a_runtime_state"] += int(c_row["cnt"]) if c_row else 0
+                elif preview_task_ids:
+                    if tbl == "agent.subagent_delegations":
+                        c_row = conn.execute(
+                            f"SELECT count(*) AS cnt FROM {tbl}"
+                            " WHERE tenant_id = %s AND (parent_task_id = ANY(%s::uuid[]) OR child_task_id = ANY(%s::uuid[]))",
+                            (tid, preview_task_ids, preview_task_ids),
+                        ).fetchone()
+                    else:
+                        c_row = conn.execute(
+                            f"SELECT count(*) AS cnt FROM {tbl} WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])",
+                            (tid, preview_task_ids),
+                        ).fetchone()
+                    counts["pg_camp_a_runtime_state"] += int(c_row["cnt"]) if c_row else 0
 
             blob_files = _discover_subject_blobs(blob_root, tid, stype, sid, storage_keys)
             blob_count = len(blob_files)
@@ -3804,6 +3878,64 @@ class PrivacyService:
                     ).fetchone()
                 residual["pg_memory_semantic_vectors"] += int(vr_vec["cnt"]) if vr_vec else 0
         conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+        camp_a_tables = (
+            "agent.task_goal_specs",
+            "agent.run_execution_plans",
+            "agent.run_verifications",
+            "agent.subagent_delegations",
+            "agent.sandbox_pipeline_runs",
+            "agent.control_command_receipts",
+        )
+        subject_task_ids = [str(r["id"]) for r in task_rows]
+        camp_a_scope_sql, camp_a_scope_args = self._row_scope_filter(
+            "pg_camp_a_runtime_state", cutoff_at, approved_scope
+        )
+        for tbl in camp_a_tables:
+            if not _can_query_table(conn, tbl, "SELECT"):
+                continue
+            if tbl == "agent.control_command_receipts":
+                if not subject_task_ids and subject_type != "user":
+                    continue
+                if subject_type == "user" and subject_task_ids:
+                    r_cnt = conn.execute(
+                        f"SELECT count(*) AS cnt FROM {tbl}"
+                        " WHERE tenant_id = %s AND ("
+                        " target_id = ANY(%s::uuid[])"
+                        " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]))"
+                        f" OR actor_user_id = %s){camp_a_scope_sql}",
+                        (tenant_id, subject_task_ids, tenant_id, subject_task_ids, subject_id, *camp_a_scope_args),
+                    ).fetchone()
+                elif subject_type == "user":
+                    r_cnt = conn.execute(
+                        f"SELECT count(*) AS cnt FROM {tbl}"
+                        f" WHERE tenant_id = %s AND actor_user_id = %s{camp_a_scope_sql}",
+                        (tenant_id, subject_id, *camp_a_scope_args),
+                    ).fetchone()
+                else:
+                    r_cnt = conn.execute(
+                        f"SELECT count(*) AS cnt FROM {tbl}"
+                        " WHERE tenant_id = %s AND ("
+                        " target_id = ANY(%s::uuid[])"
+                        " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])))"
+                        f"{camp_a_scope_sql}",
+                        (tenant_id, subject_task_ids, tenant_id, subject_task_ids, *camp_a_scope_args),
+                    ).fetchone()
+            elif not subject_task_ids:
+                continue
+            elif tbl == "agent.subagent_delegations":
+                r_cnt = conn.execute(
+                    f"SELECT count(*) AS cnt FROM {tbl}"
+                    f" WHERE tenant_id = %s AND (parent_task_id = ANY(%s::uuid[]) OR child_task_id = ANY(%s::uuid[]))"
+                    f"{camp_a_scope_sql}",
+                    (tenant_id, subject_task_ids, subject_task_ids, *camp_a_scope_args),
+                ).fetchone()
+            else:
+                r_cnt = conn.execute(
+                    f"SELECT count(*) AS cnt FROM {tbl}"
+                    f" WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]){camp_a_scope_sql}",
+                    (tenant_id, subject_task_ids, *camp_a_scope_args),
+                ).fetchone()
+            residual["pg_camp_a_runtime_state"] += int(r_cnt["cnt"]) if r_cnt else 0
         return residual
 
     def _collect_subject_storage_keys(
@@ -4306,6 +4438,89 @@ class PrivacyService:
                         vec_ids.append(mem_id)
             conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
             _upsert_db_step("pg_memory_semantic_vectors", vec_del, vec_rem, deleted_ids=vec_ids)
+
+        if "pg_camp_a_runtime_state" in targets:
+            camp_a_del = 0
+            camp_a_rem = 0
+            camp_a_ids: list[str] = []
+            subject_task_ids = [str(r["id"]) for r in task_rows]
+            camp_a_scope_sql, camp_a_scope_args = self._row_scope_filter(
+                "pg_camp_a_runtime_state", cutoff_at, approved_scope
+            )
+            conn.execute("SELECT set_config('aiagent.privacy_erasure', '1', true)")
+            camp_a_tables = (
+                "agent.sandbox_pipeline_runs",
+                "agent.subagent_delegations",
+                "agent.run_verifications",
+                "agent.run_execution_plans",
+                "agent.control_command_receipts",
+                "agent.task_goal_specs",
+            )
+            for tbl in camp_a_tables:
+                if not _can_query_table(conn, tbl, "DELETE"):
+                    continue
+                if tbl == "agent.control_command_receipts":
+                    if not subject_task_ids and subject_type != "user":
+                        continue
+                    if subject_type == "user" and subject_task_ids:
+                        where_sql = (
+                            " WHERE tenant_id = %s AND ("
+                            " target_id = ANY(%s::uuid[])"
+                            " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]))"
+                            f" OR actor_user_id = %s){camp_a_scope_sql}"
+                        )
+                        where_args = (
+                            tenant_id,
+                            subject_task_ids,
+                            tenant_id,
+                            subject_task_ids,
+                            subject_id,
+                            *camp_a_scope_args,
+                        )
+                    elif subject_type == "user":
+                        where_sql = f" WHERE tenant_id = %s AND actor_user_id = %s{camp_a_scope_sql}"
+                        where_args = (tenant_id, subject_id, *camp_a_scope_args)
+                    else:
+                        where_sql = (
+                            " WHERE tenant_id = %s AND ("
+                            " target_id = ANY(%s::uuid[])"
+                            " OR target_id IN (SELECT id FROM agent.approval_records WHERE tenant_id = %s AND task_id = ANY(%s::uuid[])))"
+                            f"{camp_a_scope_sql}"
+                        )
+                        where_args = (tenant_id, subject_task_ids, tenant_id, subject_task_ids, *camp_a_scope_args)
+                    del_rows = conn.execute(f"DELETE FROM {tbl}{where_sql} RETURNING id", where_args).fetchall()
+                    rem_row = conn.execute(f"SELECT count(*) AS cnt FROM {tbl}{where_sql}", where_args).fetchone()
+                elif not subject_task_ids:
+                    continue
+                elif tbl == "agent.subagent_delegations":
+                    del_rows = conn.execute(
+                        f"DELETE FROM {tbl}"
+                        f" WHERE tenant_id = %s AND (parent_task_id = ANY(%s::uuid[]) OR child_task_id = ANY(%s::uuid[]))"
+                        f"{camp_a_scope_sql} RETURNING id",
+                        (tenant_id, subject_task_ids, subject_task_ids, *camp_a_scope_args),
+                    ).fetchall()
+                    rem_row = conn.execute(
+                        f"SELECT count(*) AS cnt FROM {tbl}"
+                        f" WHERE tenant_id = %s AND (parent_task_id = ANY(%s::uuid[]) OR child_task_id = ANY(%s::uuid[]))"
+                        f"{camp_a_scope_sql}",
+                        (tenant_id, subject_task_ids, subject_task_ids, *camp_a_scope_args),
+                    ).fetchone()
+                else:
+                    del_rows = conn.execute(
+                        f"DELETE FROM {tbl}"
+                        f" WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]){camp_a_scope_sql} RETURNING id",
+                        (tenant_id, subject_task_ids, *camp_a_scope_args),
+                    ).fetchall()
+                    rem_row = conn.execute(
+                        f"SELECT count(*) AS cnt FROM {tbl}"
+                        f" WHERE tenant_id = %s AND task_id = ANY(%s::uuid[]){camp_a_scope_sql}",
+                        (tenant_id, subject_task_ids, *camp_a_scope_args),
+                    ).fetchone()
+                camp_a_del += len(del_rows)
+                camp_a_ids.extend(str(r["id"]) for r in del_rows)
+                camp_a_rem += int(rem_row["cnt"]) if rem_row else 0
+            conn.execute("SELECT set_config('aiagent.privacy_erasure', '0', true)")
+            _upsert_db_step("pg_camp_a_runtime_state", camp_a_del, camp_a_rem, deleted_ids=camp_a_ids)
 
         return deleted_by_store, remaining_by_store, storage_keys
 

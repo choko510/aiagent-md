@@ -8,3 +8,4 @@ DROP TABLE IF EXISTS agent.run_execution_plans CASCADE;
 DROP TABLE IF EXISTS agent.task_goal_specs CASCADE;
 REVOKE SELECT ON agent.approval_records FROM aiagent_model_gateway;
 REVOKE EXECUTE ON FUNCTION agent.run_cost_settlement_summary(uuid, uuid) FROM aiagent_api;
+DROP FUNCTION IF EXISTS agent.forbid_mutation_unless_privacy_erasure();

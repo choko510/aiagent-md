@@ -13,11 +13,15 @@ from typing import Any
 
 class StepStatus(StrEnum):
     PENDING = "pending"
+    READY = "ready"
     RUNNING = "running"
+    WAITING_APPROVAL = "waiting_approval"
+    WAITING_INPUT = "waiting_input"
     COMPLETED = "completed"
     FAILED = "failed"
     SKIPPED = "skipped"
     CANCELLED = "cancelled"
+    SUPERSEDED = "superseded"
 
 
 class RunControlStatus(StrEnum):
@@ -108,6 +112,34 @@ _MULTISTEP_CUE_RE = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+# R16-03: Japanese constraint / criteria / approval / evidence / budget extractors
+_JP_CONSTRAINT_RE = re.compile(
+    r"(?:^|[。、\n])\s*([^。\n]*(?:必ず|禁止|してはいけない|しないで|読み取り専用|変更禁止|送信禁止|削除禁止|のみ|以外禁止|厳守)[^。\n]*)"
+)
+_JP_FORBIDDEN_RE = re.compile(
+    r"(送信禁止|削除禁止|変更禁止|実行禁止|外部送信禁止|書き込み禁止|送信しない|削除しない|変更しない|実行しない)"
+)
+_JP_CRITERIA_RE = re.compile(r"(?:完了条件|受け入れ条件|達成条件)\s*[：:]\s*([^。\n]+)")
+_JP_APPROVAL_RE = re.compile(r"(承認必須|承認が必要|実行前に承認|送信前に承認|確認してから[^。\n]{0,20})")
+_JP_EVIDENCE_RE = re.compile(r"(根拠を示|出典を明記|証拠付き|証跡を|エビデンス)")
+_DOMAIN_RE = re.compile(
+    r"\b(?:only\s+(?:domain|host|url)|allowed\s+host)\s*[:=]?\s*([a-z0-9.-]+\.[a-z]{2,})", re.IGNORECASE
+)
+_ISO_TS_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b")
+_UUID_RE = re.compile(r"\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b", re.IGNORECASE)
+_REQ_ID_RE = re.compile(
+    r"""(?:"|')?(?:request_id|trace_id|nonce|timestamp|ts)(?:"|')?\s*[:=]\s*(?:"|')?[A-Za-z0-9._-]+(?:"|')?""",
+    re.IGNORECASE,
+)
+
+
+def normalize_evidence_text(text: str) -> str:
+    """Normalize volatile timestamps, UUIDs, and request IDs before evidence digesting (R16-08)."""
+    s = _ISO_TS_RE.sub("<TS>", text)
+    s = _UUID_RE.sub("<UUID>", s)
+    s = _REQ_ID_RE.sub("<ID>", s)
+    return re.sub(r"\s+", " ", s).strip()
+
 
 @dataclass(frozen=True)
 class GoalSpec:
@@ -124,12 +156,16 @@ class GoalSpec:
     max_identical_actions: int = 3
     hard_constraints: tuple[str, ...] = ()
     soft_preferences: tuple[str, ...] = ()
-    allowed_tools: frozenset[str] = frozenset()
+    allowed_tools: frozenset[str] | None = None
     forbidden_actions: frozenset[str] = frozenset()
     deadline_at: str | None = None
     required_approvals: tuple[str, ...] = ()
     evidence_requirements: tuple[str, ...] = ()
     source: str = "user"
+    network_destinations: frozenset[str] = frozenset()
+    workspace_scope: str | None = None
+    ambiguous_constraints: tuple[str, ...] = ()
+    parent_authority_ref: str | None = None
 
     def __post_init__(self) -> None:
         if not self.goal_id.strip():
@@ -144,8 +180,8 @@ class GoalSpec:
             raise PlanValidationError("max_identical_actions must be >= 1")
         if self.max_micro_usd is not None and self.max_micro_usd < 0:
             raise PlanValidationError("max_micro_usd must be >= 0")
-        if self.source not in ("user", "steer"):
-            raise PlanValidationError(f"source must be 'user' or 'steer', got {self.source!r}")
+        if self.source not in ("user", "steer", "delegation"):
+            raise PlanValidationError(f"source must be 'user', 'steer', or 'delegation', got {self.source!r}")
 
         merged_hard = _dedupe_clean_tuple((*self.constraints, *self.hard_constraints))
         object.__setattr__(self, "constraints", merged_hard)
@@ -162,7 +198,7 @@ class GoalSpec:
             "hard_constraints": list(self.hard_constraints),
             "soft_preferences": list(self.soft_preferences),
             "acceptance_criteria": list(self.acceptance_criteria),
-            "allowed_tools": sorted(self.allowed_tools),
+            "allowed_tools": sorted(self.allowed_tools) if self.allowed_tools is not None else None,
             "forbidden_tools": sorted(self.forbidden_tools),
             "forbidden_actions": sorted(self.forbidden_actions),
             "max_steps": self.max_steps,
@@ -173,6 +209,9 @@ class GoalSpec:
             "required_approvals": list(self.required_approvals),
             "evidence_requirements": list(self.evidence_requirements),
             "source": self.source,
+            "network_destinations": sorted(self.network_destinations),
+            "workspace_scope": self.workspace_scope,
+            "parent_authority_ref": self.parent_authority_ref,
         }
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
@@ -185,7 +224,7 @@ class GoalSpec:
             "hard_constraints": list(self.hard_constraints),
             "soft_preferences": list(self.soft_preferences),
             "acceptance_criteria": list(self.acceptance_criteria),
-            "allowed_tools": sorted(self.allowed_tools),
+            "allowed_tools": sorted(self.allowed_tools) if self.allowed_tools is not None else None,
             "forbidden_tools": sorted(self.forbidden_tools),
             "forbidden_actions": sorted(self.forbidden_actions),
             "max_steps": self.max_steps,
@@ -196,6 +235,10 @@ class GoalSpec:
             "required_approvals": list(self.required_approvals),
             "evidence_requirements": list(self.evidence_requirements),
             "source": self.source,
+            "network_destinations": sorted(self.network_destinations),
+            "workspace_scope": self.workspace_scope,
+            "ambiguous_constraints": list(self.ambiguous_constraints),
+            "parent_authority_ref": self.parent_authority_ref,
             "immutable_sha256": self.canonical_sha256(),
         }
 
@@ -213,7 +256,9 @@ class GoalSpec:
             hard_constraints=raw_hard,
             soft_preferences=tuple(str(x) for x in d.get("soft_preferences", ())),
             acceptance_criteria=tuple(str(x) for x in d.get("acceptance_criteria", ())),
-            allowed_tools=frozenset(str(x) for x in d.get("allowed_tools", ())),
+            allowed_tools=(
+                frozenset(str(x) for x in d["allowed_tools"]) if d.get("allowed_tools") is not None else None
+            ),
             forbidden_tools=frozenset(str(x) for x in d.get("forbidden_tools", ())),
             forbidden_actions=frozenset(str(x) for x in d.get("forbidden_actions", ())),
             max_steps=int(d.get("max_steps", 32)),
@@ -224,6 +269,10 @@ class GoalSpec:
             required_approvals=tuple(str(x) for x in d.get("required_approvals", ())),
             evidence_requirements=tuple(str(x) for x in d.get("evidence_requirements", ())),
             source=str(d.get("source", "user")),
+            network_destinations=frozenset(str(x) for x in d.get("network_destinations", ())),
+            workspace_scope=str(d["workspace_scope"]) if d.get("workspace_scope") is not None else None,
+            ambiguous_constraints=tuple(str(x) for x in d.get("ambiguous_constraints", ())),
+            parent_authority_ref=str(d["parent_authority_ref"]) if d.get("parent_authority_ref") is not None else None,
         )
 
     @classmethod
@@ -236,7 +285,7 @@ class GoalSpec:
         max_steps: int = 32,
         max_replans: int = 3,
         max_micro_usd: int | None = None,
-        allowed_tools: frozenset[str] = frozenset(),
+        allowed_tools: frozenset[str] | None = None,
         forbidden_tools: frozenset[str] = frozenset(),
         deadline_at: str | None = None,
     ) -> GoalSpec:
@@ -271,10 +320,31 @@ class GoalSpec:
             if action:
                 forbidden_actions.add(action)
 
+        for match in _JP_CONSTRAINT_RE.finditer(text):
+            clause = match.group(1).strip()
+            if clause:
+                hard_constraints.append(clause)
+        if "読み取り専用" in text:
+            hard_constraints.append("read-only")
+        for match in _JP_FORBIDDEN_RE.finditer(text):
+            tok = match.group(1).strip()
+            if "送信" in tok:
+                forbidden_actions.add("send_message")
+            elif "削除" in tok:
+                forbidden_actions.add("delete")
+            elif "変更" in tok or "書き込み" in tok:
+                forbidden_actions.add("write")
+            elif "実行" in tok:
+                forbidden_actions.add("execute")
+
         soft_prefs = [m.group(1).strip().rstrip(",;.") for m in _PREF_RE.finditer(text) if m.group(1).strip()]
         criteria = [m.group(1).strip().rstrip(",;.") for m in _CRITERIA_RE.finditer(text) if m.group(1).strip()]
+        criteria.extend(m.group(1).strip() for m in _JP_CRITERIA_RE.finditer(text) if m.group(1).strip())
         approvals = [m.group(1).strip().rstrip(",;.") for m in _APPROVAL_RE.finditer(text) if m.group(1).strip()]
+        approvals.extend(m.group(1).strip() for m in _JP_APPROVAL_RE.finditer(text) if m.group(1).strip())
         evidence = [m.group(1).strip().rstrip(",;.") for m in _EVIDENCE_RE.finditer(text) if m.group(1).strip()]
+        evidence.extend(m.group(1).strip() for m in _JP_EVIDENCE_RE.finditer(text) if m.group(1).strip())
+        net_dests = frozenset(m.group(1).lower() for m in _DOMAIN_RE.finditer(text) if m.group(1).strip())
 
         return cls(
             goal_id=goal_id,
@@ -292,6 +362,7 @@ class GoalSpec:
             required_approvals=tuple(approvals),
             evidence_requirements=tuple(evidence),
             source=source,
+            network_destinations=net_dests,
         )
 
     def assert_constraints_preserved(self, candidate: GoalSpec) -> None:
@@ -310,12 +381,12 @@ class GoalSpec:
         if missing_actions:
             raise PlanValidationError(f"candidate dropped forbidden actions: {missing_actions}")
 
-        if self.allowed_tools and (
-            not candidate.allowed_tools or not candidate.allowed_tools.issubset(self.allowed_tools)
+        if self.allowed_tools is not None and (
+            candidate.allowed_tools is None or not candidate.allowed_tools.issubset(self.allowed_tools)
         ):
             raise PlanValidationError(
                 f"candidate widened allowed_tools beyond {sorted(self.allowed_tools)}: "
-                f"{sorted(candidate.allowed_tools)}"
+                f"{sorted(candidate.allowed_tools) if candidate.allowed_tools is not None else None}"
             )
 
         if self.max_micro_usd is not None and (
@@ -330,6 +401,23 @@ class GoalSpec:
         if missing_approvals:
             raise PlanValidationError(f"candidate dropped required approvals: {missing_approvals}")
 
+        if self.network_destinations and (
+            not candidate.network_destinations or not candidate.network_destinations.issubset(self.network_destinations)
+        ):
+            raise PlanValidationError(
+                f"candidate widened network_destinations beyond {sorted(self.network_destinations)}"
+            )
+
+        if self.workspace_scope is not None and candidate.workspace_scope != self.workspace_scope:
+            raise PlanValidationError(
+                f"candidate altered workspace_scope ({self.workspace_scope!r} -> {candidate.workspace_scope!r})"
+            )
+
+        if self.parent_authority_ref is not None and candidate.parent_authority_ref != self.parent_authority_ref:
+            raise PlanValidationError(
+                f"candidate altered parent_authority_ref ({self.parent_authority_ref!r} -> {candidate.parent_authority_ref!r})"
+            )
+
 
 def should_use_planner(goal_spec: GoalSpec, *, message_count: int = 1) -> bool:
     """Return True when constraints, criteria, or multi-step cues warrant DAG planning; False for trivial chat."""
@@ -338,7 +426,7 @@ def should_use_planner(goal_spec: GoalSpec, *, message_count: int = 1) -> bool:
         or goal_spec.acceptance_criteria
         or goal_spec.forbidden_tools
         or goal_spec.forbidden_actions
-        or goal_spec.allowed_tools
+        or goal_spec.allowed_tools is not None
         or goal_spec.required_approvals
         or goal_spec.evidence_requirements
         or goal_spec.deadline_at is not None
@@ -370,6 +458,9 @@ class PlanStep:
     approval_required: bool = False
     verification_required: bool = True
     parallel_group: str | None = None
+    subagent_id: str | None = None
+    artifact_ids: list[str] = field(default_factory=list)
+    tool_call_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -387,6 +478,9 @@ class PlanStep:
             "approval_required": self.approval_required,
             "verification_required": self.verification_required,
             "parallel_group": self.parallel_group,
+            "subagent_id": self.subagent_id,
+            "artifact_ids": list(self.artifact_ids),
+            "tool_call_ids": list(self.tool_call_ids),
         }
 
     @classmethod
@@ -406,6 +500,9 @@ class PlanStep:
             approval_required=bool(d.get("approval_required", False)),
             verification_required=bool(d.get("verification_required", True)),
             parallel_group=str(d["parallel_group"]) if d.get("parallel_group") is not None else None,
+            subagent_id=str(d["subagent_id"]) if d.get("subagent_id") is not None else None,
+            artifact_ids=[str(x) for x in d.get("artifact_ids", [])],
+            tool_call_ids=[str(x) for x in d.get("tool_call_ids", [])],
         )
 
 
@@ -597,6 +694,7 @@ class ExplorationLoopGuard:
             "plan_counts": dict(self._plan_counts),
             "stalled_steps": self._stalled_steps,
             "stalled_spend_micro_usd": self._stalled_spend_micro_usd,
+            "seen_evidence_digests": sorted(self._seen_evidence_digests),
         }
 
     @classmethod
@@ -611,6 +709,7 @@ class ExplorationLoopGuard:
             _plan_counts={str(k): int(v) for k, v in dict(d.get("plan_counts", {})).items()},
             _stalled_steps=int(d.get("stalled_steps", 0)),
             _stalled_spend_micro_usd=int(d.get("stalled_spend_micro_usd", 0)),
+            _seen_evidence_digests={str(x) for x in d.get("seen_evidence_digests", ())},
         )
 
 
@@ -721,7 +820,7 @@ class ExecutionPlan:
                 raise PlanValidationError(f"step key {sid!r} does not match step_id {step.step_id!r}")
             if step.tool_name and step.tool_name in forbidden_surface:
                 raise PlanValidationError(f"step {sid!r} references forbidden tool {step.tool_name!r}")
-            if step.tool_name and self.goal.allowed_tools and step.tool_name not in self.goal.allowed_tools:
+            if step.tool_name and self.goal.allowed_tools is not None and step.tool_name not in self.goal.allowed_tools:
                 raise PlanValidationError(f"step {sid!r} references tool {step.tool_name!r} outside allowed_tools")
             for dep in step.depends_on:
                 if dep not in self.steps:
@@ -747,12 +846,25 @@ class ExecutionPlan:
         if visited != len(self.steps):
             raise PlanValidationError("plan dependency graph contains a cycle")
 
+    def refresh_ready_steps(self) -> list[PlanStep]:
+        """Promote eligible PENDING steps whose dependencies are all COMPLETED to READY."""
+        if self.control_status != RunControlStatus.RUNNING:
+            return []
+        promoted: list[PlanStep] = []
+        for step in self.steps.values():
+            if step.status == StepStatus.PENDING and all(
+                self.steps[d].status == StepStatus.COMPLETED for d in step.depends_on
+            ):
+                step.status = StepStatus.READY
+                promoted.append(step)
+        return promoted
+
     def ready_steps(self) -> list[PlanStep]:
         if self.control_status != RunControlStatus.RUNNING:
             return []
         ready: list[PlanStep] = []
         for step in self.steps.values():
-            if step.status != StepStatus.PENDING:
+            if step.status not in (StepStatus.PENDING, StepStatus.READY):
                 continue
             if all(self.steps[d].status == StepStatus.COMPLETED for d in step.depends_on):
                 ready.append(step)
@@ -762,9 +874,83 @@ class ExecutionPlan:
         if self.control_status != RunControlStatus.RUNNING:
             raise PlanValidationError(f"cannot start step while control_status={self.control_status}")
         step = self.steps[step_id]
-        if step.status != StepStatus.PENDING:
-            raise PlanValidationError(f"step {step_id!r} is {step.status}, expected pending")
+        if step.status not in (
+            StepStatus.PENDING,
+            StepStatus.READY,
+            StepStatus.WAITING_APPROVAL,
+            StepStatus.WAITING_INPUT,
+        ):
+            raise PlanValidationError(f"step {step_id!r} is {step.status}, expected pending/ready/waiting")
+        unmet = [d for d in step.depends_on if self.steps[d].status != StepStatus.COMPLETED]
+        if unmet:
+            raise PlanValidationError(f"step {step_id!r} has unmet dependencies: {unmet}")
         step.status = StepStatus.RUNNING
+
+    def mark_waiting_approval(self, step_id: str) -> None:
+        self.steps[step_id].status = StepStatus.WAITING_APPROVAL
+
+    def mark_waiting_input(self, step_id: str) -> None:
+        self.steps[step_id].status = StepStatus.WAITING_INPUT
+
+    def mark_superseded(self, step_id: str) -> None:
+        self.steps[step_id].status = StepStatus.SUPERSEDED
+
+    def bind_tool_call(self, step_id: str, tool_call_id: str) -> None:
+        if tool_call_id and tool_call_id not in self.steps[step_id].tool_call_ids:
+            self.steps[step_id].tool_call_ids.append(tool_call_id)
+
+    def bind_subagent(self, step_id: str, subagent_id: str) -> None:
+        self.steps[step_id].subagent_id = subagent_id
+
+    def bind_artifact(self, step_id: str, artifact_id: str) -> None:
+        if artifact_id and artifact_id not in self.steps[step_id].artifact_ids:
+            self.steps[step_id].artifact_ids.append(artifact_id)
+
+    def next_step_for_tool(self, tool_name: str) -> PlanStep | None:
+        """Return an active, waiting-resume, or ready step bound to tool_name, or the first ready step."""
+        for step in self.steps.values():
+            if step.status == StepStatus.RUNNING and (step.tool_name in (None, tool_name)):
+                return step
+        for step in self.steps.values():
+            if step.status in (StepStatus.WAITING_APPROVAL, StepStatus.WAITING_INPUT) and (
+                step.tool_name in (None, tool_name)
+            ):
+                return step
+        ready = self.ready_steps()
+        for step in ready:
+            if step.tool_name == tool_name:
+                return step
+        return ready[0] if ready else None
+
+    def incomplete_required_steps(self) -> list[str]:
+        return [
+            sid
+            for sid, st in self.steps.items()
+            if st.required and st.status not in (StepStatus.COMPLETED, StepStatus.SKIPPED, StepStatus.SUPERSEDED)
+        ]
+
+    def replan_with_strategy_shift(
+        self, reason: str, *, trigger: ReplanTrigger = ReplanTrigger.PREMISE_BROKEN
+    ) -> list[str]:
+        """Execute a real strategy-shifting replan while reusing COMPLETED steps (R16-08)."""
+        completed_ids = tuple(sid for sid, st in self.steps.items() if st.status == StepStatus.COMPLETED)
+        superseded = [
+            sid
+            for sid, st in self.steps.items()
+            if st.status not in (StepStatus.COMPLETED, StepStatus.RUNNING, StepStatus.SUPERSEDED)
+        ]
+        new_sid = f"replan_r{self.revision + 1}_alt"
+        alt_step = PlanStep(
+            step_id=new_sid,
+            description=f"Alternative strategy after {reason[:120]}",
+            depends_on=completed_ids,
+            expected_result="Progress with new verified evidence",
+            verification_required=True,
+        )
+        self.replan_for_trigger(trigger, [alt_step], reason=reason)
+        if superseded:
+            self.replan_history[-1]["superseded_steps"] = superseded
+        return superseded
 
     def mark_completed(self, step_id: str, *, summary: str = "", evidence_ids: list[str] | None = None) -> None:
         step = self.steps[step_id]
@@ -789,7 +975,13 @@ class ExecutionPlan:
     def cancel(self) -> None:
         self.control_status = RunControlStatus.CANCELLED
         for step in self.steps.values():
-            if step.status in (StepStatus.PENDING, StepStatus.RUNNING):
+            if step.status in (
+                StepStatus.PENDING,
+                StepStatus.READY,
+                StepStatus.RUNNING,
+                StepStatus.WAITING_APPROVAL,
+                StepStatus.WAITING_INPUT,
+            ):
                 step.status = StepStatus.CANCELLED
 
     def steer(self, instruction: str) -> None:

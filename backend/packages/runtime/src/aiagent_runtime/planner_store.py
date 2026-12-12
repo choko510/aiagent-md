@@ -1,4 +1,4 @@
-"""PostgreSQL persistence helpers for R1 GoalSpec and R2/R8 ExecutionPlan (CAMP-A)."""
+"""PostgreSQL persistence helpers for R1 GoalSpec and R2/R8 ExecutionPlan (CAMP-A R16-02/R16-03)."""
 
 from __future__ import annotations
 
@@ -14,8 +14,13 @@ from aiagent_runtime.planner import (
     ExplorationLoopGuard,
     GoalSpec,
     PlanStep,
+    PlanValidationError,
     RunControlStatus,
 )
+
+
+class PlanConcurrencyError(RuntimeError):
+    """Raised when save_execution_plan CAS fails on lease_epoch, goal_revision, restore_incarnation, or plan_revision."""
 
 
 def _format_deadline(value: Any) -> str | None:
@@ -28,13 +33,17 @@ def _format_deadline(value: Any) -> str | None:
 
 def _row_to_goal_spec(row: dict[str, Any]) -> GoalSpec:
     forbidden_raw = tuple(str(x) for x in (row.get("forbidden_actions_json") or ()))
+    raw_allowed = row.get("allowed_tools_json")
+    allowed_tools = frozenset(str(x) for x in raw_allowed) if raw_allowed is not None else None
+    parent_auth = row.get("parent_authority_json")
+    parent_ref = str(parent_auth.get("parent_run_id") or "") if isinstance(parent_auth, dict) else None
     return GoalSpec(
         goal_id=str(row["goal_id"]),
         objective=str(row["objective"]),
         hard_constraints=tuple(str(x) for x in (row.get("hard_constraints_json") or ())),
         soft_preferences=tuple(str(x) for x in (row.get("soft_preferences_json") or ())),
         acceptance_criteria=tuple(str(x) for x in (row.get("acceptance_criteria_json") or ())),
-        allowed_tools=frozenset(str(x) for x in (row.get("allowed_tools_json") or ())),
+        allowed_tools=allowed_tools,
         forbidden_actions=frozenset(forbidden_raw),
         forbidden_tools=frozenset(forbidden_raw),
         max_micro_usd=int(row["budget_micro_usd"]) if row.get("budget_micro_usd") is not None else None,
@@ -42,6 +51,7 @@ def _row_to_goal_spec(row: dict[str, Any]) -> GoalSpec:
         required_approvals=tuple(str(x) for x in (row.get("required_approvals_json") or ())),
         evidence_requirements=tuple(str(x) for x in (row.get("evidence_requirements_json") or ())),
         source=str(row.get("source") or "user"),
+        parent_authority_ref=parent_ref or None,
     )
 
 
@@ -52,22 +62,27 @@ def save_goal_spec(
     goal_revision: int,
     owner_user_id: str,
     spec: GoalSpec,
+    *,
+    parent_authority: dict[str, Any] | None = None,
 ) -> str:
     """Append-only insert of a GoalSpec into agent.task_goal_specs (ON CONFLICT DO NOTHING)."""
     record_id = str(uuid.uuid4())
     forbidden_combined = sorted(spec.forbidden_actions | spec.forbidden_tools)
+    auth_payload = parent_authority
+    if auth_payload is None and spec.parent_authority_ref:
+        auth_payload = {"parent_run_id": spec.parent_authority_ref}
     with db.tx(tenant=tenant_id) as c:
         row = c.execute(
             "INSERT INTO agent.task_goal_specs ("
             " id, tenant_id, task_id, goal_revision, owner_user_id, goal_id, objective,"
             " acceptance_criteria_json, hard_constraints_json, soft_preferences_json,"
             " allowed_tools_json, forbidden_actions_json, budget_micro_usd, deadline_at,"
-            " required_approvals_json, evidence_requirements_json, source, immutable_sha256"
+            " required_approvals_json, evidence_requirements_json, source, parent_authority_json, immutable_sha256"
             ") VALUES ("
             " %s, %s, %s, %s, %s, %s, %s,"
             " %s, %s, %s,"
             " %s, %s, %s, %s,"
-            " %s, %s, %s, %s"
+            " %s, %s, %s, %s, %s"
             ") ON CONFLICT (tenant_id, task_id, goal_revision) DO NOTHING"
             " RETURNING id",
             (
@@ -81,13 +96,14 @@ def save_goal_spec(
                 Jsonb(list(spec.acceptance_criteria)),
                 Jsonb(list(spec.hard_constraints)),
                 Jsonb(list(spec.soft_preferences)),
-                Jsonb(sorted(spec.allowed_tools)),
+                Jsonb(sorted(spec.allowed_tools)) if spec.allowed_tools is not None else None,
                 Jsonb(forbidden_combined),
                 spec.max_micro_usd,
                 spec.deadline_at,
                 Jsonb(list(spec.required_approvals)),
                 Jsonb(list(spec.evidence_requirements)),
                 spec.source,
+                Jsonb(auth_payload) if auth_payload is not None else None,
                 spec.canonical_sha256(),
             ),
         ).fetchone()
@@ -113,7 +129,7 @@ def load_goal_spec(
                 "SELECT goal_id, objective, acceptance_criteria_json, hard_constraints_json,"
                 " soft_preferences_json, allowed_tools_json, forbidden_actions_json,"
                 " budget_micro_usd, deadline_at, required_approvals_json,"
-                " evidence_requirements_json, source"
+                " evidence_requirements_json, source, parent_authority_json"
                 " FROM agent.task_goal_specs"
                 " WHERE tenant_id = %s AND task_id = %s AND goal_revision = %s",
                 (tenant_id, task_id, goal_revision),
@@ -123,7 +139,7 @@ def load_goal_spec(
                 "SELECT goal_id, objective, acceptance_criteria_json, hard_constraints_json,"
                 " soft_preferences_json, allowed_tools_json, forbidden_actions_json,"
                 " budget_micro_usd, deadline_at, required_approvals_json,"
-                " evidence_requirements_json, source"
+                " evidence_requirements_json, source, parent_authority_json"
                 " FROM agent.task_goal_specs"
                 " WHERE tenant_id = %s AND task_id = %s"
                 " ORDER BY goal_revision DESC LIMIT 1",
@@ -142,8 +158,12 @@ def save_execution_plan(
     goal_revision: int,
     plan: ExecutionPlan,
     replan_reason: str = "initial",
+    *,
+    expected_lease_epoch: int | None = None,
+    expected_restore_incarnation: int | None = None,
+    expected_plan_revision: int | None = None,
 ) -> str:
-    """Upsert an ExecutionPlan revision into agent.run_execution_plans."""
+    """Persist an ExecutionPlan revision with CAS verification on lease_epoch, goal_revision, restore_incarnation, and plan_revision."""
     record_id = str(uuid.uuid4())
     steps_payload = [step.to_dict() for step in plan.steps.values()]
     loop_guard_payload = plan.loop_guard.to_dict()
@@ -152,6 +172,49 @@ def save_execution_plan(
     effective_reason = replan_reason or plan.last_replan_reason or "initial"
 
     with db.tx(tenant=tenant_id) as c:
+        if (
+            expected_lease_epoch is not None
+            or expected_restore_incarnation is not None
+            or expected_plan_revision is not None
+        ):
+            run_row = c.execute(
+                "SELECT lease_epoch, input_goal_revision, restore_incarnation"
+                " FROM agent.runs"
+                " WHERE tenant_id = %s AND id = %s"
+                " FOR UPDATE",
+                (tenant_id, run_id),
+            ).fetchone()
+            if run_row is None:
+                raise PlanConcurrencyError(f"run {run_id} not found for CAS plan save")
+            if expected_lease_epoch is not None and int(run_row["lease_epoch"]) != int(expected_lease_epoch):
+                raise PlanConcurrencyError(
+                    f"stale lease_epoch: expected {expected_lease_epoch}, current {run_row['lease_epoch']}"
+                )
+            if int(run_row["input_goal_revision"]) != int(goal_revision):
+                raise PlanConcurrencyError(
+                    f"stale goal_revision: expected {goal_revision}, current {run_row['input_goal_revision']}"
+                )
+            if expected_restore_incarnation is not None and int(run_row["restore_incarnation"]) != int(
+                expected_restore_incarnation
+            ):
+                raise PlanConcurrencyError(
+                    f"stale restore_incarnation: expected {expected_restore_incarnation},"
+                    f" current {run_row['restore_incarnation']}"
+                )
+
+        if expected_plan_revision is not None:
+            rev_row = c.execute(
+                "SELECT COALESCE(MAX(plan_revision), 0) AS max_rev"
+                " FROM agent.run_execution_plans"
+                " WHERE tenant_id = %s AND run_id = %s",
+                (tenant_id, run_id),
+            ).fetchone()
+            current_rev = int(rev_row["max_rev"]) if rev_row is not None else 0
+            if current_rev != int(expected_plan_revision):
+                raise PlanConcurrencyError(
+                    f"plan_revision conflict: expected {expected_plan_revision}, current {current_rev}"
+                )
+
         row = c.execute(
             "INSERT INTO agent.run_execution_plans ("
             " id, tenant_id, task_id, run_id, goal_revision, plan_revision,"
@@ -218,7 +281,7 @@ def load_latest_execution_plan(
             "SELECT goal_id, objective, acceptance_criteria_json, hard_constraints_json,"
             " soft_preferences_json, allowed_tools_json, forbidden_actions_json,"
             " budget_micro_usd, deadline_at, required_approvals_json,"
-            " evidence_requirements_json, source"
+            " evidence_requirements_json, source, parent_authority_json"
             " FROM agent.task_goal_specs"
             " WHERE tenant_id = %s AND task_id = %s AND goal_revision = %s",
             (tenant_id, task_id, goal_revision),
@@ -233,7 +296,9 @@ def load_latest_execution_plan(
     elif isinstance(goal_snapshot, dict):
         goal = GoalSpec.from_dict(goal_snapshot)
     else:
-        goal = GoalSpec(goal_id=f"task-{task_id}", objective="restored execution plan")
+        raise PlanValidationError(
+            f"cannot restore execution plan for run {run_id}: authoritative GoalSpec missing for task {task_id} rev {goal_revision}"
+        )
 
     raw_steps = row.get("steps_json") or []
     steps = {str(item["step_id"]): PlanStep.from_dict(dict(item)) for item in raw_steps}

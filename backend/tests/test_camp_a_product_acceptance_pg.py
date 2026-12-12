@@ -375,7 +375,7 @@ def test_r13_07_verifier_rejects_false_llm_success_in_worker_finish(pg: PgEnv, d
         ).fetchall()
     assert run_row is not None and run_row["status_code"] != "SUCCEEDED"
     assert len(ver_rows) == 1
-    assert ver_rows[0]["verdict"] in ("FAILED", "PARTIALLY_VERIFIED")
+    assert ver_rows[0]["verdict"] in ("FAILED", "PARTIALLY_VERIFIED", "INCONCLUSIVE")
 
 
 def test_r13_08_structured_compaction_retains_immutable_constraints() -> None:

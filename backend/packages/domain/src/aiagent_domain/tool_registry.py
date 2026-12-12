@@ -281,4 +281,180 @@ def build_default_tool_registry() -> ToolRegistry:
             profiles=profiles,
         )
         registry.register(manifest, profiles=profiles, builtin=True)
+    register_camp_d_browser_contracts(registry)
+    register_camp_g_artifact_contracts(registry)
     return registry
+
+
+# ---------------------------------------------------------------------------
+# R16-10: CAMP-D Browser & CAMP-G Artifact/Evidence Tool Registry Contracts
+# ---------------------------------------------------------------------------
+CAMP_D_BROWSER_PROVIDER = ToolProviderIdentity(
+    provider_id="camp-d-browser-engine",
+    kind="browser",
+    version="1.0.0",
+    owner_campaign="CAMP-D",
+)
+
+CAMP_G_ARTIFACT_PROVIDER = ToolProviderIdentity(
+    provider_id="camp-g-artifact-multimodal",
+    kind="artifact",
+    version="1.0.0",
+    owner_campaign="CAMP-G",
+)
+
+CAMP_A_PIPELINE_PROVIDER = ToolProviderIdentity(
+    provider_id="camp-a-sandbox-pipeline",
+    kind="runtime",
+    version="1.0.0",
+    owner_campaign="CAMP-A",
+)
+
+
+def register_camp_d_browser_contracts(registry: ToolRegistry) -> list[ToolManifest]:
+    """Register CAMP-D Browser Engine actions and Human Takeover pause/resume contract (R16-10)."""
+    specs = [
+        (
+            "browser_navigate",
+            "read",
+            False,
+            "Navigate managed browser session to an egress-checked URL.",
+            ("browser", "read"),
+        ),
+        (
+            "browser_snapshot",
+            "read",
+            False,
+            "Capture accessible DOM snapshot and viewport metadata.",
+            ("browser", "read"),
+        ),
+        (
+            "browser_click",
+            "write_reversible",
+            False,
+            "Click a target element in a managed browser session.",
+            ("browser", "interact"),
+        ),
+        (
+            "browser_type",
+            "write_reversible",
+            False,
+            "Type text into a form input inside a managed browser session.",
+            ("browser", "interact"),
+        ),
+        (
+            "browser_submit",
+            "external_irreversible",
+            True,
+            "Submit a form or finalize an external web action (approval required).",
+            ("browser", "external_submit"),
+        ),
+        (
+            "browser_download",
+            "write_reversible",
+            False,
+            "Download an egress-checked file into the sandbox workspace.",
+            ("browser", "download"),
+        ),
+        (
+            "browser_takeover_request",
+            "write_reversible",
+            False,
+            "Pause run into WAITING_INPUT for Human Takeover (CAPTCHA/MFA/login).",
+            ("browser", "human_takeover"),
+        ),
+        (
+            "browser_takeover_resume",
+            "read",
+            False,
+            "Resume managed browser session after verified Human Takeover completion.",
+            ("browser", "human_takeover"),
+        ),
+    ]
+    out: list[ToolManifest] = []
+    for key, risk, approval, desc, caps in specs:
+        m = ToolManifest(
+            tool_key=key,
+            contract_version=ToolContractVersion(1, 0, 0),
+            provider=CAMP_D_BROWSER_PROVIDER,
+            risk_class=risk,
+            approval_required=approval,
+            executor="camp_d_browser",
+            parameters_schema={
+                "type": "object",
+                "properties": {"session_id": {"type": "string"}},
+                "additionalProperties": True,
+            },
+            capabilities=frozenset(caps),
+            description=desc,
+            feature_flag="AIAGENT_BROWSER_ENGINE_ENABLED",
+        )
+        if registry.resolve(key, include_revoked=True) is not None:
+            continue
+        out.append(registry.register(m, profiles=("browser", "web"), builtin=True))
+    return out
+
+
+def register_camp_g_artifact_contracts(registry: ToolRegistry) -> list[ToolManifest]:
+    """Register CAMP-G Artifact/Multimodal and CAMP-A Sandbox Pipeline contracts (R16-10)."""
+    manifests = [
+        ToolManifest(
+            tool_key="ingest_file_readonly",
+            contract_version=ToolContractVersion(1, 0, 0),
+            provider=CAMP_G_ARTIFACT_PROVIDER,
+            risk_class="read",
+            approval_required=False,
+            executor="camp_g_multimodal",
+            parameters_schema={
+                "type": "object",
+                "properties": {"artifactId": {"type": "string"}, "question": {"type": "string"}},
+                "required": ["artifactId"],
+            },
+            capabilities=frozenset({"multimodal", "canonical_evidence", "read"}),
+            description="Read-only grounded extraction over an owned parsed multimodal artifact.",
+        ),
+        ToolManifest(
+            tool_key="generate_artifact",
+            contract_version=ToolContractVersion(1, 0, 0),
+            provider=CAMP_G_ARTIFACT_PROVIDER,
+            risk_class="write_reversible",
+            approval_required=False,
+            executor="camp_g_artifact",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "format": {"type": "string", "enum": ["docx", "xlsx", "pptx", "pdf", "png", "svg", "html"]},
+                    "title": {"type": "string"},
+                    "content": {"type": "object"},
+                },
+                "required": ["format", "title"],
+            },
+            capabilities=frozenset({"artifact_generation", "canonical_evidence"}),
+            description="Generate a verified downloadable artifact with SHA-256 content digest.",
+            feature_flag="AIAGENT_ARTIFACT_GEN_ENABLED",
+        ),
+        ToolManifest(
+            tool_key="run_sandbox_pipeline",
+            contract_version=ToolContractVersion(1, 0, 0),
+            provider=CAMP_A_PIPELINE_PROVIDER,
+            risk_class="write_reversible",
+            approval_required=False,
+            executor="camp_a_pipeline",
+            parameters_schema={
+                "type": "object",
+                "properties": {
+                    "pipeline_id": {"type": "string"},
+                    "steps": {"type": "array", "items": {"type": "object"}},
+                },
+                "required": ["pipeline_id", "steps"],
+            },
+            capabilities=frozenset({"sandbox_pipeline", "dag", "checkpointed"}),
+            description="Execute a multi-step DAG sandbox tool pipeline through ToolGateway with durable checkpoints.",
+        ),
+    ]
+    out: list[ToolManifest] = []
+    for m in manifests:
+        if registry.resolve(m.tool_key, include_revoked=True) is not None:
+            continue
+        out.append(registry.register(m, profiles=("default",), builtin=True))
+    return out

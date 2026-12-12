@@ -33,3 +33,11 @@ CAMP-A provides the runtime lifecycle extension boundary without implementing CA
 - **CAMP-B (Skill/Recipe Packaging)**: `AUD-FND-008.a`, `AUD-FND-008.b`, `AUD-FND-008.c`
 - **CAMP-F (Rust/Tauri Device Client)**: `AUD-FND-010`
 - **Governance (Contract Ratification)**: `AUD-FND-011`
+
+## 5. R16 Closure Updates (2026-12-12T13:17:00Z)
+
+- **Independent Result Verifier (`R16-01`)**: `verify_run_outcome()` and `RuntimeWorker._verify_final_outcome()` enforce 6 canonical verdicts, validate all 9 `CanonicalEvidenceRef` authority fields against CAMP-G's canonical evidence contract, reject LLM self-attestation on execution tasks, and fail closed on unrecognized/unsettled tool receipts.
+- **Executable DAG Planner & Compaction (`R16-02 / R16-03 / R16-08 / R16-09`)**: `ExecutionPlan` binds live tool calls, handles `GraphInterrupt`/`AwaitingApproval`, uses `SELECT ... FOR UPDATE` CAS persistence, persists loop guard evidence digests with real spend deltas, and strips/prepends `<immutable_runtime_state>` on compaction.
+- **Durable Subagents & Pipelines (`R16-04 / R16-05 / R16-06`)**: Subagent depth is derived authoritatively from PG, child `task_goal_specs` record `source='delegation'` and `parent_authority_json`, child reservations/settlements are enforced in `ModelGateway` and `commands.py`, and `execute_tool_gateway_pipeline()` fails closed on forbidden tools, `TimeoutError`, and `UNKNOWN` receipts across retries and checkpoint resumes.
+- **Privacy & Restore-Safe Erasure (`R16-11`)**: All 6 Migration `0072` tables are registered under `pg_camp_a_runtime_state` (`totalStores: 25`, `retentionSupported: false`), exported under the `camp_a_runtime_state` DSAR bucket, counted in `preview_erasure`, and verified for zero reappearance across Backup A -> Erasure -> Restore A.
+- **Independent Review (`R16-15`)**: 3 independent reviewers audited all R16 changes (27 findings: 4 P0, 14 P1, 9 P2); all 27 findings are resolved and regression-tested against real PostgreSQL 15.

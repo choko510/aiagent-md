@@ -319,6 +319,7 @@ class PersistentSubagentDelegationStore:
         parent_run_id: str,
         spec: SubagentSpec,
         profile_code: str = "default",
+        max_depth: int = 8,
     ) -> tuple[str, str, str]:
         """Atomically reserve parent budget and create child Task, GoalRevision, Run, seed checkpoint, and Delegation.
 
@@ -348,9 +349,22 @@ class PersistentSubagentDelegationStore:
             if parent_run["status_code"] in _TERMINAL_RUN_STATUSES or parent_run["status_code"] == "CANCELLING":
                 raise DelegationError(f"parent run status {parent_run['status_code']} cannot spawn subagents")
 
+            # R16-05: Derive authoritative delegation depth from PostgreSQL (never trust caller-supplied depth).
+            depth_row = conn.execute(
+                "SELECT COALESCE(MAX(depth), 0) + 1 AS next_depth"
+                " FROM agent.subagent_delegations"
+                " WHERE tenant_id = %s AND (child_run_id = %s OR child_task_id = %s)",
+                (tenant_id, parent_run_id, parent_task_id),
+            ).fetchone()
+            actual_depth = max(int(depth_row["next_depth"]) if depth_row is not None else 1, int(spec.depth))
+            eff_max_depth = min(max(1, int(max_depth)), 8)
+            if actual_depth > eff_max_depth:
+                raise DelegationError(f"derived delegation depth {actual_depth} exceeds limit {eff_max_depth}")
+
             # Privilege narrowing against parent GoalSpec (if persisted)
             parent_spec = conn.execute(
-                "SELECT allowed_tools_json, forbidden_actions_json, hard_constraints_json"
+                "SELECT allowed_tools_json, forbidden_actions_json, hard_constraints_json,"
+                " deadline_at, required_approvals_json, evidence_requirements_json"
                 " FROM agent.task_goal_specs"
                 " WHERE tenant_id = %s AND task_id = %s"
                 " ORDER BY goal_revision DESC LIMIT 1",
@@ -358,13 +372,21 @@ class PersistentSubagentDelegationStore:
             ).fetchone()
             parent_forbidden: set[str] = set()
             parent_hard_constraints: list[str] = []
+            parent_required_approvals: list[str] = []
+            parent_evidence_reqs: list[str] = []
+            parent_deadline: Any = None
             if parent_spec is not None:
-                parent_allowed = {str(x) for x in (parent_spec["allowed_tools_json"] or ())}
+                raw_parent_allowed = parent_spec["allowed_tools_json"]
                 parent_forbidden = {str(x) for x in (parent_spec["forbidden_actions_json"] or ())}
                 parent_hard_constraints = [str(x) for x in (parent_spec["hard_constraints_json"] or ())]
-                if parent_allowed and not (set(spec.allowed_tools) <= parent_allowed):
-                    extra = sorted(set(spec.allowed_tools) - parent_allowed)
-                    raise DelegationError(f"child allowed_tools exceed parent scope: {extra}")
+                parent_required_approvals = [str(x) for x in (parent_spec["required_approvals_json"] or ())]
+                parent_evidence_reqs = [str(x) for x in (parent_spec["evidence_requirements_json"] or ())]
+                parent_deadline = parent_spec.get("deadline_at")
+                if raw_parent_allowed is not None:
+                    parent_allowed = {str(x) for x in raw_parent_allowed}
+                    if not (set(spec.allowed_tools) <= parent_allowed):
+                        extra = sorted(set(spec.allowed_tools) - parent_allowed)
+                        raise DelegationError(f"child allowed_tools exceed parent scope: {extra}")
                 overlap = sorted(set(spec.allowed_tools) & parent_forbidden)
                 if overlap:
                     raise DelegationError(f"child allowed_tools include parent forbidden actions: {overlap}")
@@ -432,8 +454,14 @@ class PersistentSubagentDelegationStore:
                 "UPDATE agent.tasks SET active_run_id = %s, updated_at = now() WHERE tenant_id = %s AND id = %s",
                 (child_run_id, tenant_id, child_task_id),
             )
-            # Persist narrowed child task_goal_specs inheriting parent hard constraints & forbidden actions
+            # R16-05: Persist narrowed child task_goal_specs with source='delegation' & parent_authority_json
             child_goal_id = f"subgoal:{spec.subagent_id}:{child_task_id[:8]}"
+            parent_authority_payload = {
+                "parent_task_id": parent_task_id,
+                "parent_run_id": parent_run_id,
+                "delegation_id": delegation_id,
+                "depth": actual_depth,
+            }
             child_spec_canonical = {
                 "goal_id": child_goal_id,
                 "objective": spec.objective,
@@ -441,15 +469,21 @@ class PersistentSubagentDelegationStore:
                 "allowed_tools": sorted(spec.allowed_tools),
                 "forbidden_actions": sorted(parent_forbidden),
                 "budget_micro_usd": spec.budget_micro_usd,
-                "source": "user",
+                "deadline_at": parent_deadline.isoformat()
+                if hasattr(parent_deadline, "isoformat")
+                else parent_deadline,
+                "required_approvals": parent_required_approvals,
+                "evidence_requirements": parent_evidence_reqs,
+                "source": "delegation",
+                "parent_authority": parent_authority_payload,
             }
             conn.execute(
                 "INSERT INTO agent.task_goal_specs("
                 " id, tenant_id, task_id, goal_revision, owner_user_id, goal_id, objective,"
                 " acceptance_criteria_json, hard_constraints_json, soft_preferences_json,"
-                " allowed_tools_json, forbidden_actions_json, budget_micro_usd,"
-                " required_approvals_json, evidence_requirements_json, source, immutable_sha256"
-                ") VALUES (%s,%s,%s,1,%s,%s,%s,'[]'::jsonb,%s,'[]'::jsonb,%s,%s,%s,'[]'::jsonb,'[]'::jsonb,'user',%s)"
+                " allowed_tools_json, forbidden_actions_json, budget_micro_usd, deadline_at,"
+                " required_approvals_json, evidence_requirements_json, source, parent_authority_json, immutable_sha256"
+                ") VALUES (%s,%s,%s,1,%s,%s,%s,'[]'::jsonb,%s,'[]'::jsonb,%s,%s,%s,%s,%s,%s,'delegation',%s,%s)"
                 " ON CONFLICT (tenant_id, task_id, goal_revision) DO NOTHING",
                 (
                     uuid7(),
@@ -462,6 +496,10 @@ class PersistentSubagentDelegationStore:
                     Jsonb(sorted(spec.allowed_tools)),
                     Jsonb(sorted(parent_forbidden)),
                     spec.budget_micro_usd,
+                    parent_deadline,
+                    Jsonb(parent_required_approvals),
+                    Jsonb(parent_evidence_reqs),
+                    Jsonb(parent_authority_payload),
                     sha256_hex(child_spec_canonical),
                 ),
             )
@@ -481,7 +519,7 @@ class PersistentSubagentDelegationStore:
                     spec.subagent_id,
                     spec.role,
                     ExecutionMode.CHILD_RUN.value,
-                    spec.depth,
+                    actual_depth,
                     Jsonb(sorted(spec.allowed_tools)),
                     spec.budget_micro_usd,
                 ),

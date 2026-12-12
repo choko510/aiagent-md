@@ -12,6 +12,7 @@ import asyncio
 import os
 import uuid
 from dataclasses import dataclass, field
+from dataclasses import replace as dc_replace
 from typing import Any
 
 from aiagent_core import config, control
@@ -73,6 +74,7 @@ _CODE_TO_STATUS = {
     "TERMINAL": "CANCELLED",
     "BUDGET_EXHAUSTED": "BUDGET",
     "EXPLORATION_LOOP_SAFE_STOP": "PARTIAL",
+    "USER_INPUT_REQUIRED": "WAITING_INPUT",
     "MODEL_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
     "CONTEXT_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
     "PROVIDER_OUTCOME_UNKNOWN": "UNKNOWN_EFFECT",
@@ -396,12 +398,13 @@ class DeepAgentsRuntime:
             acs = tuple(getattr(goal_spec, "acceptance_criteria", ()) or ())
             fas = tuple(getattr(goal_spec, "forbidden_actions", ()) or ())
             ftools = sorted(getattr(goal_spec, "forbidden_tools", frozenset()) or ())
-            atools = sorted(getattr(goal_spec, "allowed_tools", frozenset()) or ())
+            raw_atools = getattr(goal_spec, "allowed_tools", None)
+            atools = sorted(raw_atools) if raw_atools is not None else None
             approvals = tuple(getattr(goal_spec, "required_approvals", ()) or ())
             reqs = tuple(getattr(goal_spec, "evidence_requirements", ()) or ())
             deadline = getattr(goal_spec, "deadline_at", None)
             budget = getattr(goal_spec, "max_micro_usd", None)
-            if hcs or acs or fas or ftools or atools or approvals or reqs or deadline or budget is not None:
+            if hcs or acs or fas or ftools or atools is not None or approvals or reqs or deadline or budget is not None:
                 lines.append("<authoritative_goal_constraints>")
                 if hcs:
                     lines.append(
@@ -411,8 +414,8 @@ class DeepAgentsRuntime:
                     lines.append("Forbidden Actions (MUST NOT perform): " + "; ".join(str(x) for x in fas))
                 if ftools:
                     lines.append("Forbidden Tools (MUST NOT call): " + ", ".join(str(t) for t in ftools))
-                if atools:
-                    lines.append("Allowed Tools: " + ", ".join(str(t) for t in atools))
+                if atools is not None:
+                    lines.append("Allowed Tools: " + (", ".join(str(t) for t in atools) if atools else "(none)"))
                 if approvals:
                     lines.append("Required Approvals: " + "; ".join(str(a) for a in approvals))
                 if acs:
@@ -426,7 +429,8 @@ class DeepAgentsRuntime:
                 lines.append("</authoritative_goal_constraints>")
         if execution_plan is not None:
             steps = getattr(execution_plan, "steps", {}) or {}
-            if steps:
+            steer_notes = getattr(execution_plan, "steer_notes", []) or []
+            if len(steps) > 1 or steer_notes:
                 lines.append("<active_execution_plan>")
                 for sid, st in list(steps.items())[:16]:
                     lines.append(f"- [{st.status.value}] {sid}: {st.description}")
@@ -446,6 +450,7 @@ class DeepAgentsRuntime:
         subagent_coordinator: Any = None,
         budget_micro_usd: int | None = None,
         spent_micro_usd: int = 0,
+        refresh_live_state: Any = None,
     ) -> SegmentOutcome:
         if profile == "development":
             dev_cycle = await asyncio.to_thread(self._load_queued_dev_cycle, claim)
@@ -457,20 +462,25 @@ class DeepAgentsRuntime:
                 seg: SegmentOutcome = await self.dev_runner.run_cycle_segment(claim, dev_cycle)
                 return seg
         selected_model = self._run_model(claim)
-        from aiagent_domain.tools import PROFILE_TOOLS
+        from aiagent_domain.tools import INTERNAL_TOOLS, PROFILE_TOOLS
 
-        allowed_tools = frozenset(PROFILE_TOOLS.get(profile, ()))
-        if goal_spec is None:
+        base_allowed_tools = (
+            frozenset(PROFILE_TOOLS.get(profile, ()))
+            | frozenset(INTERNAL_TOOLS)
+            | frozenset({"task", "ingest_file_readonly", "generate_artifact", "run_sandbox_pipeline"})
+        )
+        if goal_spec is None and hasattr(self.db, "tx"):
             try:
                 from .planner_store import load_goal_spec
 
                 goal_spec = await asyncio.to_thread(
                     load_goal_spec, self.db, claim.tenant_id, claim.task_id, claim.goal_revision
                 )
-            except Exception:
-                goal_spec = None
-        if goal_spec is not None and getattr(goal_spec, "allowed_tools", None):
-            allowed_tools = allowed_tools & frozenset(goal_spec.allowed_tools)
+            except Exception as exc:
+                return SegmentOutcome("ERROR", detail=f"GOAL_SPEC_LOAD_FAILED:{type(exc).__name__}")
+        gs_allowed_raw = getattr(goal_spec, "allowed_tools", None) if goal_spec is not None else None
+        # R16-03: explicit empty frozenset() denies all tools; non-empty intersects with profile+internal surface.
+        allowed_tools = base_allowed_tools if gs_allowed_raw is None else base_allowed_tools & frozenset(gs_allowed_raw)
         rc = RunCtx(
             claim,
             self.gw,
@@ -484,8 +494,16 @@ class DeepAgentsRuntime:
             budget_micro_usd=budget_micro_usd,
             spent_micro_usd=spent_micro_usd,
             allowed_tools=allowed_tools,
+            refresh_live_state=refresh_live_state,
         )
         mcp_specs = await self._load_mcp_tools(rc)
+        if mcp_specs:
+            mcp_names = frozenset(str(s.get("name") or "") for s in mcp_specs if s.get("name"))
+            if gs_allowed_raw is None:
+                allowed_tools = allowed_tools | mcp_names
+            else:
+                allowed_tools = allowed_tools | (mcp_names & frozenset(gs_allowed_raw))
+            rc = dc_replace(rc, allowed_tools=allowed_tools)
         artifacts = await list_run_multimodal_artifacts(rc)
         connectors_enabled = os.environ.get("AIAGENT_CONNECTORS_ENABLED", "").strip().lower() in {
             "1",
@@ -534,7 +552,26 @@ class DeepAgentsRuntime:
                 budget_micro_usd=budget_micro_usd,
                 spent_micro_usd=spent_micro_usd,
                 allowed_tools=allowed_tools,
+                refresh_live_state=refresh_live_state,
             )
+        dynamic_tool_names: set[str] = set()
+        if skills:
+            dynamic_tool_names.add("skill_read")
+        if artifacts:
+            dynamic_tool_names.add("ingest_file_readonly")
+        if connectors:
+            dynamic_tool_names.add("connector_invoke_readonly")
+        for name in cap_tools:
+            if name in STUBS:
+                dynamic_tool_names.add(name)
+        if dynamic_tool_names:
+            admitted_dynamic = (
+                frozenset(dynamic_tool_names)
+                if gs_allowed_raw is None
+                else frozenset(dynamic_tool_names) & frozenset(gs_allowed_raw)
+            )
+            allowed_tools = allowed_tools | admitted_dynamic
+            rc = dc_replace(rc, allowed_tools=allowed_tools)
         extra_tools = [
             *make_mcp_tools(mcp_specs),
             *([STUBS["skill_read"]] if skills else []),

@@ -21,6 +21,10 @@ class PipelineStepState(StrEnum):
     CANCELLED = "cancelled"
 
 
+class UnknownPipelineEffectError(RuntimeError):
+    """Raised when a pipeline step produces an UNKNOWN external effect (must never auto-retry)."""
+
+
 class PipelineError(RuntimeError):
     """Raised on invalid pipeline topology, authorization denial, or resource rejection."""
 
@@ -128,6 +132,17 @@ class SandboxToolPipeline:
                 # Prevent double execution of external side effects when an effect receipt already exists.
                 if idem_key in cp.effect_receipts:
                     receipt = cp.effect_receipts[idem_key]
+                    if str(receipt.get("status") or "").upper() == "UNKNOWN":
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED:{sid}",
+                            effect_receipts=dict(cp.effect_receipts),
+                        )
                     cached_out = receipt.get("output")
                     restored = dict(cached_out) if isinstance(cached_out, dict) else dict(receipt)
                     cp.completed_outputs[sid] = restored
@@ -189,9 +204,15 @@ class SandboxToolPipeline:
                             error=f"awaiting_approval: step {sid!r} ({step.tool_name})",
                             effect_receipts=dict(cp.effect_receipts),
                         )
-                    if not auth_res:
+                    if auth_res is not True:
                         if self._on_step_checkpoint is not None:
                             await self._on_step_checkpoint(cp)
+                        deny_detail = auth_res if isinstance(auth_res, str) and auth_res.strip() else ""
+                        err_msg = (
+                            f"gateway denied step {sid!r} ({step.tool_name}): {deny_detail}"
+                            if deny_detail
+                            else f"gateway denied step {sid!r} ({step.tool_name})"
+                        )
                         return PipelineResult(
                             pipeline_id=self.pipeline_id,
                             succeeded=False,
@@ -199,7 +220,7 @@ class SandboxToolPipeline:
                             outputs=dict(cp.completed_outputs),
                             artifact_refs=dict(cp.artifact_refs),
                             failed_step_id=sid,
-                            error=f"gateway denied step {sid!r} ({step.tool_name})",
+                            error=err_msg,
                             effect_receipts=dict(cp.effect_receipts),
                         )
                     cp.attempts[sid] = attempt
@@ -209,6 +230,8 @@ class SandboxToolPipeline:
                             out = await asyncio.wait_for(coro, timeout=step.timeout_s)
                         else:
                             out = await coro
+                        if isinstance(out, dict) and str(out.get("status") or "").upper() == "UNKNOWN":
+                            raise UnknownPipelineEffectError(f"step {sid!r} returned UNKNOWN effect")
                         if self._validate_result is not None and not self._validate_result(step, out):
                             raise RuntimeError(f"step {sid!r} output failed validation")
                         cp.completed_outputs[sid] = out
@@ -228,9 +251,47 @@ class SandboxToolPipeline:
                             await self._on_step_checkpoint(cp)
                         last_err = None
                         break
+                    except UnknownPipelineEffectError as exc:
+                        # R16-06: NEVER auto-retry UNKNOWN external effects; persist receipt and fail-closed.
+                        cp.effect_receipts[idem_key] = {
+                            "step_id": sid,
+                            "tool_name": step.tool_name,
+                            "idempotency_key": idem_key,
+                            "status": "UNKNOWN",
+                            "error": str(exc),
+                        }
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED: {exc}",
+                            effect_receipts=dict(cp.effect_receipts),
+                        )
                     except TimeoutError:
-                        last_err = f"step {sid!r} timed out after {step.timeout_s}s (unknown effect outcome)"
-                        break
+                        cp.effect_receipts[idem_key] = {
+                            "step_id": sid,
+                            "tool_name": step.tool_name,
+                            "idempotency_key": idem_key,
+                            "status": "UNKNOWN",
+                            "error": f"step {sid!r} timed out after {step.timeout_s}s",
+                        }
+                        if self._on_step_checkpoint is not None:
+                            await self._on_step_checkpoint(cp)
+                        return PipelineResult(
+                            pipeline_id=self.pipeline_id,
+                            succeeded=False,
+                            cancelled=False,
+                            outputs=dict(cp.completed_outputs),
+                            artifact_refs=dict(cp.artifact_refs),
+                            failed_step_id=sid,
+                            error=f"UNKNOWN_EFFECT_RECONCILIATION_REQUIRED: step {sid!r} timed out after {step.timeout_s}s",
+                            effect_receipts=dict(cp.effect_receipts),
+                        )
                     except asyncio.CancelledError:
                         self._cancelled = True
                         if self._on_step_checkpoint is not None:
@@ -369,3 +430,84 @@ class DurablePipelineStore:
             ).fetchone()
             assert row is not None
             return str(row["id"])
+
+
+async def execute_tool_gateway_pipeline(
+    *,
+    db: Database,
+    tenant_id: str,
+    task_id: str,
+    run_id: str,
+    pipeline_id: str,
+    steps: list[PipelineStep],
+    tool_gateway_submit: Callable[[str, dict[str, Any], str], Awaitable[dict[str, Any]]],
+    allowed_tools: frozenset[str] | None = None,
+    forbidden_tools: frozenset[str] = frozenset(),
+    admit_resource: ResourceAdmitFn | None = None,
+) -> PipelineResult:
+    """Execute a durable SandboxToolPipeline through ToolGateway (never bypassing Gateway or retrying UNKNOWN) (R16-06)."""
+    store = DurablePipelineStore()
+    existing_cp = store.load_checkpoint(db, tenant_id, run_id, pipeline_id)
+
+    last_attempts: dict[str, int] = dict(existing_cp.attempts) if existing_cp is not None else {}
+
+    async def _authorize(step_id: str, tool_name: str, _args: dict[str, Any]) -> bool | str:
+        if tool_name in forbidden_tools:
+            return False
+        return not (allowed_tools is not None and tool_name not in allowed_tools)
+
+    async def _execute(step: PipelineStep, prev_outputs: dict[str, dict[str, Any]], idem_key: str) -> dict[str, Any]:
+        merged_args = dict(step.args)
+        if step.depends_on:
+            merged_args["_depends_outputs"] = {d: prev_outputs.get(d, {}) for d in step.depends_on}
+        res = await tool_gateway_submit(step.tool_name, merged_args, idem_key)
+        status = str(res.get("status") or "").upper()
+        if status == "UNKNOWN":
+            raise UnknownPipelineEffectError(f"step {step.step_id} returned UNKNOWN effect")
+        if status in ("PENDING_APPROVAL", "AWAITING_APPROVAL", "DENIED", "CANCELLED", "FAILED", "ERROR"):
+            raise RuntimeError(f"step {step.step_id} gateway returned {status}")
+        return res
+
+    async def _on_checkpoint(cp: PipelineCheckpoint) -> None:
+        last_attempts.clear()
+        last_attempts.update(cp.attempts)
+        store.save_checkpoint(
+            db,
+            tenant_id=tenant_id,
+            task_id=task_id,
+            run_id=run_id,
+            pipeline_id=pipeline_id,
+            steps=steps,
+            checkpoint=cp,
+            status="running",
+        )
+
+    pipe = SandboxToolPipeline(
+        pipeline_id=pipeline_id,
+        steps=steps,
+        authorize=_authorize,
+        execute=_execute,
+        admit_resource=admit_resource,
+        on_step_checkpoint=_on_checkpoint,
+    )
+    res = await pipe.run(checkpoint=existing_cp)
+    final_status = "succeeded" if res.succeeded else ("cancelled" if res.cancelled else "failed")
+    store.save_checkpoint(
+        db,
+        tenant_id=tenant_id,
+        task_id=task_id,
+        run_id=run_id,
+        pipeline_id=pipeline_id,
+        steps=steps,
+        checkpoint=PipelineCheckpoint(
+            pipeline_id=pipeline_id,
+            completed_outputs=dict(res.outputs),
+            artifact_refs=dict(res.artifact_refs),
+            attempts=dict(last_attempts),
+            effect_receipts=dict(res.effect_receipts),
+        ),
+        status=final_status,
+        failed_step_id=res.failed_step_id,
+        error_message=res.error,
+    )
+    return res

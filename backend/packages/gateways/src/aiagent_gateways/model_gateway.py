@@ -922,7 +922,25 @@ class ModelGateway:
                 " FROM agent.model_attempts WHERE tenant_id=%s AND run_id=%s",
                 (req.claim.tenant_id, req.claim.run_id),
             ).fetchall()
-            if _sum_attempts_cost(run_rows) + est_cost > effective_run_limit:
+            child_reserved_cost = 0
+            tbl_rows = c.execute("SELECT to_regclass('agent.subagent_delegations') AS tbl").fetchall()
+            has_subagent_tbl = tbl_rows[0] if tbl_rows else None
+            if has_subagent_tbl is not None and has_subagent_tbl.get("tbl") is not None:
+                c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (req.claim.tenant_id,))
+                child_rows = c.execute(
+                    "SELECT COALESCE(SUM("
+                    " CASE WHEN status IN ('queued', 'running', 'paused')"
+                    " THEN GREATEST(reserved_micro_usd, spent_micro_usd)"
+                    " ELSE spent_micro_usd END"
+                    "), 0)::bigint AS child_cost"
+                    " FROM agent.subagent_delegations"
+                    " WHERE tenant_id=%s AND parent_run_id=%s",
+                    (req.claim.tenant_id, req.claim.run_id),
+                ).fetchall()
+                child_row = child_rows[0] if child_rows else None
+                if child_row is not None and child_row.get("child_cost") is not None:
+                    child_reserved_cost = max(0, int(child_row["child_cost"]))
+            if _sum_attempts_cost(run_rows) + child_reserved_cost + est_cost > effective_run_limit:
                 core_metrics.record_cost_guard_decision(ps_label, "deny_budget_exhausted")
                 return "BUDGET_EXHAUSTED"
         if self.daily_micro_usd_limit is not None:

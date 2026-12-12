@@ -138,7 +138,8 @@ class RunCtx:
     subagent_coordinator: Any = None
     budget_micro_usd: int | None = None
     spent_micro_usd: int = 0
-    allowed_tools: frozenset[str] = frozenset()
+    allowed_tools: frozenset[str] | None = None
+    refresh_live_state: Callable[[], dict[str, Any]] | None = None
 
 
 def run_ctx(config: RunnableConfig | None = None) -> RunCtx:
@@ -926,9 +927,10 @@ def _format_immutable_runtime_state(rc: RunCtx) -> str:
         ftools = sorted(getattr(gs, "forbidden_tools", frozenset()) or ())
         if ftools:
             parts.append("Forbidden Tools (IMMUTABLE): " + ", ".join(str(t) for t in ftools))
-        atools = sorted(getattr(gs, "allowed_tools", frozenset()) or ())
-        if atools:
-            parts.append("Allowed Tools (IMMUTABLE): " + ", ".join(str(t) for t in atools))
+        raw_atools = getattr(gs, "allowed_tools", None)
+        if raw_atools is not None:
+            atools = sorted(raw_atools)
+            parts.append("Allowed Tools (IMMUTABLE): " + (", ".join(str(t) for t in atools) if atools else "(none)"))
         approvals = tuple(getattr(gs, "required_approvals", ()) or ())
         if approvals:
             parts.append("Required Approvals (IMMUTABLE): " + "; ".join(str(a) for a in approvals))
@@ -937,6 +939,8 @@ def _format_immutable_runtime_state(rc: RunCtx) -> str:
             parts.append("Evidence Requirements: " + "; ".join(str(e) for e in reqs))
         if getattr(gs, "deadline_at", None):
             parts.append(f"Deadline: {gs.deadline_at}")
+        if getattr(gs, "parent_authority_ref", None):
+            parts.append(f"Parent Authority Ref (IMMUTABLE): {gs.parent_authority_ref}")
     if rc.budget_micro_usd is not None:
         rem = max(0, int(rc.budget_micro_usd) - int(rc.spent_micro_usd))
         parts.append(f"Remaining Cost Budget (micro-USD): {rem} / {int(rc.budget_micro_usd)}")
@@ -946,7 +950,7 @@ def _format_immutable_runtime_state(rc: RunCtx) -> str:
         pending = [
             f"{sid}({st.status.value})"
             for sid, st in steps.items()
-            if st.status.value in ("pending", "running", "failed")
+            if st.status.value in ("pending", "ready", "running", "waiting_approval", "waiting_input", "failed")
         ]
         if pending:
             parts.append("Active/Pending Plan Steps: " + ", ".join(pending[:16]))
@@ -969,28 +973,58 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
     def name(self) -> str:
         return f"RuntimeGovernanceMiddleware[{self.stream}]"
 
+    def _build_mw_ctx(
+        self,
+        rc: RunCtx,
+        phase: Any,
+        *,
+        tool_name: str | None = None,
+        tool_args: dict[str, Any] | None = None,
+        tool_result: dict[str, Any] | None = None,
+        error: str | None = None,
+    ) -> Any:
+        from .middleware import MiddlewareContext
+
+        live: dict[str, Any] = {}
+        if rc.refresh_live_state is not None:
+            try:
+                live = dict(rc.refresh_live_state() or {})
+            except Exception:
+                live = {}
+        spent = int(live.get("spent_micro_usd", rc.spent_micro_usd))
+        budget = live.get("budget_micro_usd", rc.budget_micro_usd)
+        pressure_ok = bool(live.get("resource_pressure_ok", True))
+        meta = dict(live.get("metadata") or {})
+        return MiddlewareContext(
+            run_id=rc.claim.run_id,
+            tenant_id=rc.claim.tenant_id,
+            phase=phase,
+            tool_name=tool_name,
+            tool_args=tool_args or {},
+            tool_result=tool_result,
+            error=error,
+            metadata=meta,
+            goal_revision=rc.claim.goal_revision,
+            lease_epoch=int(live.get("lease_epoch", rc.claim.lease_epoch)),
+            spent_micro_usd=spent,
+            budget_micro_usd=budget,
+            allowed_tools=rc.allowed_tools,
+            forbidden_tools=(
+                frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
+                | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
+            )
+            if rc.goal_spec is not None
+            else frozenset(),
+            model_name=rc.model,
+            resource_pressure_ok=pressure_ok,
+        )
+
     async def awrap_model_call(self, request: Any, handler: Any) -> Any:
         rc = run_ctx(getattr(getattr(request, "runtime", None), "config", None))
         if rc.middleware_chain is not None:
-            from .middleware import MiddlewareContext, MiddlewarePhase
+            from .middleware import MiddlewarePhase
 
-            mw_ctx = MiddlewareContext(
-                run_id=rc.claim.run_id,
-                tenant_id=rc.claim.tenant_id,
-                phase=MiddlewarePhase.BEFORE_MODEL,
-                goal_revision=rc.claim.goal_revision,
-                lease_epoch=rc.claim.lease_epoch,
-                spent_micro_usd=rc.spent_micro_usd,
-                budget_micro_usd=rc.budget_micro_usd,
-                allowed_tools=rc.allowed_tools,
-                forbidden_tools=(
-                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
-                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
-                )
-                if rc.goal_spec is not None
-                else frozenset(),
-                model_name=rc.model,
-            )
+            mw_ctx = self._build_mw_ctx(rc, MiddlewarePhase.BEFORE_MODEL)
             dec = await rc.middleware_chain.run(mw_ctx)
             if not dec.allow:
                 raise GatewayRejected(dec.reason[:60] or "MIDDLEWARE_BLOCKED")
@@ -999,78 +1033,126 @@ class RuntimeGovernanceMiddleware(AgentMiddleware):
     async def awrap_tool_call(self, request: Any, handler: Any) -> Any:
         rc = run_ctx(getattr(getattr(request, "runtime", None), "config", None))
         tool_name = str(request.tool_call.get("name") or "")
+        tool_call_id = str(request.tool_call.get("id") or "")
         tool_args = dict(request.tool_call.get("args") or {})
         if rc.middleware_chain is not None:
-            from .middleware import MiddlewareContext, MiddlewarePhase
+            from .middleware import MiddlewarePhase
 
-            mw_ctx = MiddlewareContext(
-                run_id=rc.claim.run_id,
-                tenant_id=rc.claim.tenant_id,
-                phase=MiddlewarePhase.BEFORE_TOOL,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                goal_revision=rc.claim.goal_revision,
-                lease_epoch=rc.claim.lease_epoch,
-                spent_micro_usd=rc.spent_micro_usd,
-                budget_micro_usd=rc.budget_micro_usd,
-                allowed_tools=rc.allowed_tools,
-                forbidden_tools=(
-                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
-                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
-                )
-                if rc.goal_spec is not None
-                else frozenset(),
-                model_name=rc.model,
-            )
+            mw_ctx = self._build_mw_ctx(rc, MiddlewarePhase.BEFORE_TOOL, tool_name=tool_name, tool_args=tool_args)
             dec = await rc.middleware_chain.run(mw_ctx)
             if not dec.allow:
                 raise GatewayRejected(dec.reason[:60] or "TOOL_POLICY_BLOCKED")
-        is_external_wait = tool_name in ("wait", "poll", "sleep", "watch") or bool(tool_args.get("wait"))
+
+        # R16-08: Only authorized wait tools qualify as external waits; never trust raw tool_args["wait"].
+        is_external_wait = tool_name in ("wait", "poll", "sleep", "watch")
         if rc.loop_guard is not None and tool_name:
-            from .planner import LoopGuardAction
+            from .planner import LoopGuardAction, PlanValidationError
 
             verdict = rc.loop_guard.evaluate_tool_call(tool_name, tool_args, is_external_wait=is_external_wait)
             if verdict.action == LoopGuardAction.SAFE_STOP:
                 raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
-        result = await handler(request)
+            if verdict.action == LoopGuardAction.ASK_USER:
+                raise GatewayRejected("USER_INPUT_REQUIRED")
+            if verdict.action == LoopGuardAction.REPLAN:
+                if rc.execution_plan is not None:
+                    try:
+                        rc.execution_plan.replan_with_strategy_shift(verdict.reason or f"repeated tool {tool_name}")
+                    except PlanValidationError:
+                        raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP") from None
+                return ToolMessage(
+                    content=(
+                        f"LoopGuard blocked repeated tool call {tool_name!r} and triggered strategy shift: "
+                        f"{verdict.reason or 'try an alternative approach'}"
+                    ),
+                    tool_call_id=tool_call_id or f"replan_{tool_name}",
+                )
+
+        # R16-02: Bind tool call to executable ExecutionPlan step & enforce DAG dependencies.
+        from .planner import PlanValidationError as _PlanValidationError
+
+        bound_step = None
+        if rc.execution_plan is not None and tool_name:
+            try:
+                bound_step = rc.execution_plan.next_step_for_tool(tool_name)
+                if bound_step is not None:
+                    if bound_step.status.value in ("pending", "ready", "waiting_approval", "waiting_input"):
+                        rc.execution_plan.mark_running(bound_step.step_id)
+                    if tool_call_id:
+                        rc.execution_plan.bind_tool_call(bound_step.step_id, tool_call_id)
+            except _PlanValidationError:
+                raise GatewayRejected("PLAN_CONSTRAINT_VIOLATION") from None
+            except Exception:
+                bound_step = None
+
+        spend_before = int(rc.spent_micro_usd)
+        result: Any = None
+        tool_exc: BaseException | None = None
+        from langgraph.errors import GraphInterrupt
+
+        try:
+            result = await handler(request)
+            if bound_step is not None and rc.execution_plan is not None:
+                txt_summary = getattr(result, "text", None) or getattr(result, "content", None) or ""
+                rc.execution_plan.mark_completed(
+                    bound_step.step_id,
+                    summary=str(txt_summary)[:240] if isinstance(txt_summary, str) else type(result).__name__,
+                )
+                rc.execution_plan.refresh_ready_steps()
+        except (AwaitingApproval, GraphInterrupt) as exc:
+            tool_exc = exc
+            if bound_step is not None and rc.execution_plan is not None:
+                rc.execution_plan.mark_waiting_approval(bound_step.step_id)
+            raise
+        except Exception as exc:
+            tool_exc = exc
+            if bound_step is not None and rc.execution_plan is not None:
+                rc.execution_plan.mark_failed(bound_step.step_id, str(exc)[:200])
+            raise
+        finally:
+            # R16-07: Guarantee AFTER_TOOL cleanup/audit executes even on exception.
+            if rc.middleware_chain is not None:
+                from .middleware import MiddlewarePhase
+
+                after_ctx = self._build_mw_ctx(
+                    rc,
+                    MiddlewarePhase.AFTER_TOOL,
+                    tool_name=tool_name,
+                    tool_args=tool_args,
+                    tool_result={"type": type(result).__name__} if result is not None else None,
+                    error=str(tool_exc)[:200] if tool_exc is not None else None,
+                )
+                after_dec = await rc.middleware_chain.run(after_ctx)
+                if tool_exc is None and not after_dec.allow:
+                    raise GatewayRejected(after_dec.reason[:60] or "AFTER_TOOL_BLOCKED")
+
         if rc.loop_guard is not None:
-            from .planner import LoopGuardAction
+            from .planner import LoopGuardAction, PlanValidationError, normalize_evidence_text
 
             txt = getattr(result, "text", None) or getattr(result, "content", None) or ""
             digest = ""
             if isinstance(txt, str) and txt.strip():
                 from aiagent_domain import sha256_hex
 
-                digest = sha256_hex(txt)[:16]
-            prog_verdict = rc.loop_guard.observe_evidence_digest(digest, 0, is_external_wait=is_external_wait)
+                digest = sha256_hex(normalize_evidence_text(txt))[:16]
+            spend_after = int(rc.spent_micro_usd)
+            if rc.refresh_live_state is not None:
+                try:
+                    live_after = rc.refresh_live_state()
+                    if isinstance(live_after, dict) and live_after.get("spent_micro_usd") is not None:
+                        spend_after = max(spend_after, int(live_after["spent_micro_usd"]))
+                except Exception:
+                    pass
+            spend_delta = max(0, spend_after - spend_before)
+            prog_verdict = rc.loop_guard.observe_evidence_digest(digest, spend_delta, is_external_wait=is_external_wait)
             if prog_verdict.action == LoopGuardAction.SAFE_STOP:
                 raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP")
-        if rc.middleware_chain is not None:
-            from .middleware import MiddlewareContext, MiddlewarePhase
-
-            after_ctx = MiddlewareContext(
-                run_id=rc.claim.run_id,
-                tenant_id=rc.claim.tenant_id,
-                phase=MiddlewarePhase.AFTER_TOOL,
-                tool_name=tool_name,
-                tool_args=tool_args,
-                tool_result={"type": type(result).__name__},
-                goal_revision=rc.claim.goal_revision,
-                lease_epoch=rc.claim.lease_epoch,
-                spent_micro_usd=rc.spent_micro_usd,
-                budget_micro_usd=rc.budget_micro_usd,
-                allowed_tools=rc.allowed_tools,
-                forbidden_tools=(
-                    frozenset(getattr(rc.goal_spec, "forbidden_tools", frozenset()) or ())
-                    | frozenset(getattr(rc.goal_spec, "forbidden_actions", frozenset()) or ())
-                )
-                if rc.goal_spec is not None
-                else frozenset(),
-                model_name=rc.model,
-            )
-            after_dec = await rc.middleware_chain.run(after_ctx)
-            if not after_dec.allow:
-                raise GatewayRejected(after_dec.reason[:60] or "AFTER_TOOL_BLOCKED")
+            if prog_verdict.action == LoopGuardAction.ASK_USER:
+                raise GatewayRejected("USER_INPUT_REQUIRED")
+            if prog_verdict.action == LoopGuardAction.REPLAN and rc.execution_plan is not None:
+                try:
+                    rc.execution_plan.replan_with_strategy_shift(prog_verdict.reason or "stalled evidence")
+                except PlanValidationError:
+                    raise GatewayRejected("EXPLORATION_LOOP_SAFE_STOP") from None
         return result
 
 
@@ -1083,8 +1165,16 @@ def _summarizer(stream: str) -> Callable[[list[BaseMessage]], Any]:
             "hard constraint, forbidden action, approval, budget, or steer instruction."
         )
         resp = await call_model(rc, "summarize" if stream == "main" else stream, sys_msg, to_neutral(messages), [])
+        import re as _re
+
         summary = str(resp.get("content", ""))
-        if state_block and "<immutable_runtime_state>" not in summary:
+        summary = _re.sub(
+            r"<immutable_runtime_state>.*?</immutable_runtime_state>",
+            "",
+            summary,
+            flags=_re.DOTALL | _re.IGNORECASE,
+        ).strip()
+        if state_block:
             return f"{state_block}\n\n{summary}".strip()
         return summary
 

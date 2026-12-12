@@ -1222,5 +1222,46 @@
       "rationale": "Existing PostgreSQL/Gateway/Runtime/Sentinel/Control mechanism verified intact against canonical spec on main + CAMP-A regression suite.",
       "test_reference": "tests/test_control.py; tests/test_wave4_models.py; tests/test_wave9_e2e_acceptance.py; tests/test_db_migrations.py"
     }
-  ]
+  ],
+  "r16_closure": {
+    "generated_at_utc": "2026-12-12T13:17:00Z",
+    "draft_pr": 184,
+    "pre_r16_head_sha": "51daaaf81e18ed169edc5928e76fae4fc85fa898",
+    "audit_baseline_pr": 174,
+    "audit_baseline_sha": "8dacdc11a69049af098524333dccd3bba6a4b715",
+    "independent_review_summary": {
+      "reviewers": 3,
+      "total_findings": 27,
+      "p0": 4,
+      "p1": 14,
+      "p2": 9,
+      "resolved": 27,
+      "open": 0
+    },
+    "local_verification": {
+      "ruff_format_check": "PASS",
+      "ruff_check": "PASS",
+      "mypy": "PASS (13 source files)",
+      "test_camp_a_r16_closure_pg": "9 passed",
+      "test_db_migrations": "12 passed",
+      "test_camp_a_product_acceptance_and_k2_and_combined_and_obs": "56 passed"
+    },
+    "deliverables": [
+      "r16-finding-reconciliation.json",
+      "r16-independent-verifier-evidence.json",
+      "r16-executable-planner-evidence.json",
+      "r16-goal-authority.md",
+      "r16-subagent-product-e2e.json",
+      "r16-budget-settlement-evidence.json",
+      "r16-pipeline-product-e2e.json",
+      "r16-middleware-lifecycle.json",
+      "r16-tool-registry-integration.json",
+      "r16-privacy-restore-evidence.json",
+      "r16-resource-benchmark.md",
+      "r16-ci-root-cause.md",
+      "r16-independent-review.json",
+      "downstream-handoff.md",
+      "closure-ledger.json"
+    ]
+  }
 }
