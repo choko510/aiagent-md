@@ -999,7 +999,7 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
                             )
                         )
                         continue
-                    ref_sheet = rm.group(1) or rm.group(2) or name
+                    ref_sheet = rng_match.group(1) or rng_match.group(2) or name
                     if ref_sheet not in sheet_name_set:
                         defects.append(
                             InspectionDefectV1(
@@ -1011,8 +1011,8 @@ def _inspect_xlsx(raw: bytes, plan: XlsxPlanV1, *, font_status: str, warnings: l
                             )
                         )
                         continue
-                    r1 = int(rm.group(4))
-                    r2 = int(rm.group(6)) if rm.group(6) else r1
+                    r1 = int(rng_match.group(4))
+                    r2 = int(rng_match.group(6)) if rng_match.group(6) else r1
                     target_ws = wb[ref_sheet]
                     if r1 > r2 or r2 > max(1, target_ws.max_row):
                         defects.append(

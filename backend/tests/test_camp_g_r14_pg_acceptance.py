@@ -17,6 +17,7 @@ import time
 import uuid
 
 import pytest
+from aiagent_core import migrate
 from aiagent_core.db import Database
 from aiagent_core.evidence import (
     CanonicalEvidenceStore,
@@ -41,6 +42,12 @@ from reportlab.pdfgen import canvas as rl_canvas
 
 PG_URL = os.environ.get("AIAGENT_TEST_PG_URL")
 pytestmark = pytest.mark.skipif(not PG_URL, reason="AIAGENT_TEST_PG_URL not set")
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _ensure_r14_pg_migrations() -> None:
+    if PG_URL:
+        migrate.up(PG_URL)
 
 
 def _new_db() -> Database:
