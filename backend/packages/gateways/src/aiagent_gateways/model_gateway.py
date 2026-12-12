@@ -432,6 +432,7 @@ class ModelGateway:
         catalog: ModelCatalog | None = None,
         require_known_rates: bool | None = None,
         require_provider_hard_cap: bool = False,
+        require_verified_capability: bool | None = None,
         daily_micro_usd_limit: int | None = None,
         run_micro_usd_limit: int | None = None,
         governor: ResourceGovernor | None = None,
@@ -470,6 +471,11 @@ class ModelGateway:
         )
         self.require_provider_hard_cap = bool(require_provider_hard_cap) or (
             os.environ.get("AIAGENT_MODEL_REQUIRE_PROVIDER_HARD_CAP", "").strip() == "1"
+        )
+        self.require_verified_capability = (
+            bool(require_verified_capability)
+            if require_verified_capability is not None
+            else (os.environ.get("AIAGENT_MODEL_REQUIRE_VERIFIED_CAPABILITY", "").strip() == "1")
         )
         self.daily_micro_usd_limit = (
             daily_micro_usd_limit
@@ -662,6 +668,7 @@ class ModelGateway:
             route_rate=rate,
             require_known_rates=req_known,
             require_provider_hard_cap=req_hard_cap,
+            require_verified_capability=self.require_verified_capability,
         )
         if rej is not None:
             return rej
@@ -912,7 +919,21 @@ class ModelGateway:
                 " FROM agent.model_attempts WHERE tenant_id=%s AND run_id=%s",
                 (req.claim.tenant_id, req.claim.run_id),
             ).fetchall()
-            if _sum_attempts_cost(run_rows) + est_cost > effective_run_limit:
+            child_reserved_cost = 0
+            tbl_rows = c.execute("SELECT to_regclass('agent.subagent_delegations') AS tbl").fetchall()
+            has_subagent_tbl = tbl_rows[0] if tbl_rows else None
+            if has_subagent_tbl is not None and has_subagent_tbl.get("tbl") is not None:
+                c.execute("SELECT set_config('aiagent.tenant_id', %s, true)", (req.claim.tenant_id,))
+                child_rows = c.execute(
+                    "SELECT COALESCE(SUM(GREATEST(reserved_micro_usd, spent_micro_usd)), 0)::bigint AS child_cost"
+                    " FROM agent.subagent_delegations"
+                    " WHERE tenant_id=%s AND parent_run_id=%s",
+                    (req.claim.tenant_id, req.claim.run_id),
+                ).fetchall()
+                child_row = child_rows[0] if child_rows else None
+                if child_row is not None and child_row.get("child_cost") is not None:
+                    child_reserved_cost = max(0, int(child_row["child_cost"]))
+            if _sum_attempts_cost(run_rows) + child_reserved_cost + est_cost > effective_run_limit:
                 core_metrics.record_cost_guard_decision(ps_label, "deny_budget_exhausted")
                 return "BUDGET_EXHAUSTED"
         if self.daily_micro_usd_limit is not None:
@@ -1031,6 +1052,11 @@ class ModelGateway:
                             c, req.claim, str(task["workspace_id"]), cap_tool
                         ):
                             surface.add(cap_tool)
+                    if "run_sandbox_pipeline" in req.tools:
+                        from aiagent_domain.tools import get_tool_registry
+
+                        if get_tool_registry().resolve("run_sandbox_pipeline", include_revoked=False) is not None:
+                            surface.add("run_sandbox_pipeline")
                 if not cached:
                     prior_unknown = c.execute(
                         "SELECT id,reason_code,provider_key FROM agent.model_attempts"
@@ -1526,6 +1552,128 @@ class ModelGateway:
                 self.verify_claim_with_llm(claim, model, quote, full_text, source_hash=source_hash, nli=nli),
             ).result()
 
+    def _build_structured_compaction_anchors(
+        self,
+        *,
+        claim: Claim,
+        goal_text: str,
+        run: dict[str, Any],
+        Anchor: Any,
+        AnchorKind: Any,
+    ) -> tuple[Any, ...]:
+        """Build typed immutable anchors from PostgreSQL authoritative runtime tables (CAMP-A R7)."""
+        with self.db.tx(tenant=claim.tenant_id) as c:
+            return self._build_structured_compaction_anchors_tx(
+                c, claim=claim, goal_text=goal_text, run=run, Anchor=Anchor, AnchorKind=AnchorKind
+            )
+
+    def _build_structured_compaction_anchors_tx(
+        self,
+        c: Any,
+        *,
+        claim: Claim,
+        goal_text: str,
+        run: dict[str, Any],
+        Anchor: Any,
+        AnchorKind: Any,
+    ) -> tuple[Any, ...]:
+        anchors: list[Any] = [Anchor(AnchorKind.GOAL_REF, f"goal:{claim.goal_revision}", goal_text)]
+        spec_row = c.execute(
+            "SELECT objective, hard_constraints_json, forbidden_actions_json, budget_micro_usd,"
+            " deadline_at, evidence_requirements_json, required_approvals_json"
+            " FROM agent.task_goal_specs"
+            " WHERE tenant_id=%s AND task_id=%s AND goal_revision <= %s"
+            " ORDER BY goal_revision DESC LIMIT 1",
+            (claim.tenant_id, claim.task_id, claim.goal_revision),
+        ).fetchone()
+        if spec_row is not None:
+            for idx, hc in enumerate(spec_row["hard_constraints_json"] or ()):
+                val = str(hc).strip()
+                if val:
+                    anchors.append(Anchor(AnchorKind.CONSTRAINT, f"hard_constraint:{idx}", val))
+            for idx, fa in enumerate(spec_row["forbidden_actions_json"] or ()):
+                val = str(fa).strip()
+                if val:
+                    anchors.append(Anchor(AnchorKind.EXCLUSION, f"forbidden_action:{idx}", val))
+            if spec_row["budget_micro_usd"] is not None:
+                usd_val = f"{max(0, int(spec_row['budget_micro_usd'])) / 1_000_000:.6f}"
+                anchors.append(
+                    Anchor(AnchorKind.MONEY, f"goal_budget:{claim.goal_revision}", usd_val, unit="usd", currency="USD")
+                )
+            if spec_row["deadline_at"] is not None:
+                anchors.append(
+                    Anchor(AnchorKind.DATE_TIME, f"goal_deadline:{claim.goal_revision}", str(spec_row["deadline_at"]))
+                )
+            for idx, er in enumerate(spec_row["evidence_requirements_json"] or ()):
+                val = str(er).strip()
+                if val:
+                    anchors.append(Anchor(AnchorKind.CONSTRAINT, f"evidence_req:{idx}", val))
+        if run.get("token_budget") is not None:
+            rem_tok = max(
+                0,
+                int(run["token_budget"]) - int(run.get("tokens_used") or 0) - int(run.get("tokens_reserved") or 0),
+            )
+            anchors.append(
+                Anchor(
+                    AnchorKind.CONSTRAINT,
+                    f"run_budget:{claim.run_id}",
+                    f"remaining_budget_units {rem_tok}",
+                    unit="units",
+                )
+            )
+        if run.get("max_cost_micro_usd") is not None:
+            spend_row = c.execute(
+                "SELECT COALESCE(SUM(estimated_cost_micro_usd), 0)::bigint AS spent"
+                " FROM agent.cost_usage_records"
+                " WHERE tenant_id=%s AND run_id=%s AND estimated_cost_micro_usd IS NOT NULL",
+                (claim.tenant_id, claim.run_id),
+            ).fetchone()
+            spent_cost = int(spend_row["spent"]) if spend_row is not None else 0
+            rem_cost = max(0, int(run["max_cost_micro_usd"]) - spent_cost)
+            usd_rem = f"{rem_cost / 1_000_000:.6f}"
+            anchors.append(
+                Anchor(AnchorKind.MONEY, f"run_cost_budget:{claim.run_id}", usd_rem, unit="usd", currency="USD")
+            )
+        approvals = c.execute(
+            "SELECT id, tool_key, decision_code FROM agent.approval_records"
+            " WHERE tenant_id=%s AND run_id=%s AND decision_code IN ('PENDING','APPROVED')"
+            " ORDER BY requested_at DESC LIMIT 10",
+            (claim.tenant_id, claim.run_id),
+        ).fetchall()
+        for a in approvals:
+            anchors.append(Anchor(AnchorKind.APPROVAL, f"approval:{a['id']}", f"{a['tool_key']}:{a['decision_code']}"))
+        plan_row = c.execute(
+            "SELECT plan_revision, steps_json, steer_notes_json FROM agent.run_execution_plans"
+            " WHERE tenant_id=%s AND run_id=%s ORDER BY plan_revision DESC LIMIT 1",
+            (claim.tenant_id, claim.run_id),
+        ).fetchone()
+        if plan_row is not None:
+            for idx, note in enumerate(plan_row["steer_notes_json"] or ()):
+                val = str(note).strip()
+                if val:
+                    anchors.append(Anchor(AnchorKind.CONSTRAINT, f"steer_note:{idx}", val))
+            for st in (plan_row["steps_json"] or ())[:16]:
+                if not isinstance(st, dict):
+                    continue
+                sid = str(st.get("step_id") or "")
+                stt = str(st.get("status") or "")
+                desc = str(st.get("description") or "")[:160]
+                if stt in ("pending", "running"):
+                    anchors.append(Anchor(AnchorKind.PENDING_EFFECT, f"plan_step:{sid}", f"{stt}:{desc}"))
+                elif stt == "failed":
+                    err = str(st.get("error") or "failed")[:160]
+                    anchors.append(Anchor(AnchorKind.UNRESOLVED, f"tool_failure:{sid}", f"{desc}:{err}"))
+        subs = c.execute(
+            "SELECT subagent_id, role, status FROM agent.subagent_delegations"
+            " WHERE tenant_id=%s AND parent_run_id=%s ORDER BY created_at DESC LIMIT 10",
+            (claim.tenant_id, claim.run_id),
+        ).fetchall()
+        for sub in subs:
+            anchors.append(
+                Anchor(AnchorKind.PENDING_EFFECT, f"subagent:{sub['subagent_id']}", f"{sub['role']}:{sub['status']}")
+            )
+        return tuple(anchors)
+
     def compact_context(
         self,
         claim: Claim,
@@ -1669,7 +1817,13 @@ class ModelGateway:
                 policy_version=head_port.policy_version(context.scope),
                 memory_source_epoch=retrieval.source_epoch,
                 raw_event_cursor=f"head:{head}",
-                anchors=(Anchor(AnchorKind.GOAL_REF, f"goal:{claim.goal_revision}", str(task["goal_text"])),),
+                anchors=self._build_structured_compaction_anchors(
+                    claim=claim,
+                    goal_text=str(task["goal_text"]),
+                    run=run,
+                    Anchor=Anchor,
+                    AnchorKind=AnchorKind,
+                ),
                 budget=ModelBudget(
                     policy.model,
                     "v1",
@@ -2545,6 +2699,7 @@ class ModelGateway:
                 route_rates=self.route_rates,
                 breaker=self._breaker,
                 require_known_rates=self.require_known_rates,
+                require_verified_capability=self.require_verified_capability,
             )
             selectable = [str(item["model"]) for item in projected if item.get("selectable") is True]
             if not selectable:
@@ -2746,6 +2901,7 @@ class ModelGateway:
                 route_rates=self.route_rates,
                 breaker=self._breaker,
                 require_known_rates=self.require_known_rates,
+                require_verified_capability=self.require_verified_capability,
             ),
             "providers": self.catalog.project_providers(
                 profile=eff_profile,
