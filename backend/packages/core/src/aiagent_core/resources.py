@@ -957,7 +957,9 @@ class ResourceGovernor:
 
         return None, oom_triggered
 
-    def _compute_cpu_pct(self, snap: ResourceSnapshot, t_now: float, *, explicit_snapshot: bool = False) -> float | None:
+    def _compute_cpu_pct(
+        self, snap: ResourceSnapshot, t_now: float, *, explicit_snapshot: bool = False
+    ) -> float | None:
         """Compute CPU percentage from explicit snapshot field or cgroup v2 usage_usec delta."""
         if snap.cpu_pct is not None:
             self._last_cpu_pct = float(snap.cpu_pct)
@@ -1456,6 +1458,7 @@ class ResourceGovernor:
                     "reason": feas.reason,
                 },
             }
+
 
 def build_resource_projection(
     *,

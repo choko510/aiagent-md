@@ -2652,9 +2652,7 @@ class ModelGateway:
                 rate=rate,
                 usage_quality=studio_usage_quality,
                 is_fallback_rate=(
-                    rate is not None
-                    and self.fallback_route_rate is not None
-                    and rate is self.fallback_route_rate
+                    rate is not None and self.fallback_route_rate is not None and rate is self.fallback_route_rate
                 ),
             )
             if actual_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
@@ -3052,9 +3050,7 @@ class ModelGateway:
         )
         if self.require_known_rates and external_recipient and rate is None:
             raise RuntimeError("PRICE_UNKNOWN")
-        bg_has_budget_cap = (
-            self._memory_daily_micro_usd_limit() is not None or self.daily_micro_usd_limit is not None
-        )
+        bg_has_budget_cap = self._memory_daily_micro_usd_limit() is not None or self.daily_micro_usd_limit is not None
         if bg_has_budget_cap and est_pricing_source == PRICING_SOURCE_UNKNOWN:
             log.warning(
                 "cost_guard: blocking unknown-priced background extraction model=%s provider=%s under budget cap",
@@ -3233,9 +3229,7 @@ class ModelGateway:
                 external_recipient=external_recipient,
                 usage_quality=quality,
                 is_fallback_rate=(
-                    rate is not None
-                    and self.fallback_route_rate is not None
-                    and rate is self.fallback_route_rate
+                    rate is not None and self.fallback_route_rate is not None and rate is self.fallback_route_rate
                 ),
             )
             if actual_pricing_source == PRICING_SOURCE_VERIFIED_FREE:

@@ -99,7 +99,11 @@ def test_encrypted_backup_aead_hmac_tamper_detection_and_key_rotation(
             active_key_id="k2",
         )
         assert report.get("kind") == "ops_restore"
-        assert report.get("restoreSucceeded") is True or report.get("quarantineEnabled") is True or report.get("backupId") == summary["backupId"]
+        assert (
+            report.get("restoreSucceeded") is True
+            or report.get("quarantineEnabled") is True
+            or report.get("backupId") == summary["backupId"]
+        )
 
         # Tampering ciphertext is rejected even with valid key
         enc_file = bdir / "db.logical.json.enc"

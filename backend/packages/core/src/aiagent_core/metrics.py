@@ -180,10 +180,10 @@ def _format_float(value: float) -> str:
     return f"{value:.12g}"
 
 
-def _format_labels(label_names: tuple[str, ...], label_values: tuple[str, ...], extra: tuple[tuple[str, str], ...] = ()) -> str:
-    pairs: list[str] = [
-        f'{k}="{_escape_label_value(v)}"' for k, v in zip(label_names, label_values, strict=True)
-    ]
+def _format_labels(
+    label_names: tuple[str, ...], label_values: tuple[str, ...], extra: tuple[tuple[str, str], ...] = ()
+) -> str:
+    pairs: list[str] = [f'{k}="{_escape_label_value(v)}"' for k, v in zip(label_names, label_values, strict=True)]
     for k, v in extra:
         pairs.append(f'{k}="{_escape_label_value(v)}"')
     if not pairs:

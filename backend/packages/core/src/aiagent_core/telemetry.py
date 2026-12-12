@@ -36,9 +36,7 @@ TRACE_PAYLOAD_KEY = "_trace"
 MAX_ATTRIBUTE_STRING_LENGTH = 512
 
 # W3C Trace Context Level 1: version-trace_id-parent_id-trace_flags
-_TRACEPARENT_RE = re.compile(
-    r"^\s*([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-.*)?\s*$"
-)
+_TRACEPARENT_RE = re.compile(r"^\s*([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-.*)?\s*$")
 _ZERO_TRACE_ID = "0" * 32
 _ZERO_SPAN_ID = "0" * 16
 
@@ -739,11 +737,7 @@ def configure_telemetry(
     else:
         eff_enabled = bool(enabled)
 
-    eff_endpoint = (
-        endpoint
-        if endpoint is not None
-        else os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
-    )
+    eff_endpoint = endpoint if endpoint is not None else os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT", "").strip()
 
     processor: BoundedBatchSpanProcessor | None = None
     active_export = False
@@ -936,7 +930,11 @@ def with_restored_trace_context(
 # ---------------------------------------------------------------------------
 
 ASGIApp = Callable[
-    [MutableMapping[str, Any], Callable[[], Awaitable[MutableMapping[str, Any]]], Callable[[MutableMapping[str, Any]], Awaitable[None]]],
+    [
+        MutableMapping[str, Any],
+        Callable[[], Awaitable[MutableMapping[str, Any]]],
+        Callable[[MutableMapping[str, Any]], Awaitable[None]],
+    ],
     Awaitable[None],
 ]
 
@@ -990,7 +988,11 @@ class ObservabilityMiddleware:
             attributes={"http.request.method": method},
         ) as span:
             traceparent_bytes = span.context.to_traceparent().encode("ascii")
-            safe_ts = "".join(ch for ch in span.context.trace_state if 0x20 <= ord(ch) <= 0x7E)[:512] if span.context.trace_state else ""
+            safe_ts = (
+                "".join(ch for ch in span.context.trace_state if 0x20 <= ord(ch) <= 0x7E)[:512]
+                if span.context.trace_state
+                else ""
+            )
             tracestate_bytes = safe_ts.encode("ascii") if safe_ts else b""
 
             async def send_wrapper(message: MutableMapping[str, Any]) -> None:
@@ -998,11 +1000,7 @@ class ObservabilityMiddleware:
                 if message.get("type") == "http.response.start":
                     status_code = int(message.get("status", 500))
                     raw_headers = list(message.get("headers") or [])
-                    filtered = [
-                        (k, v)
-                        for (k, v) in raw_headers
-                        if k.lower() not in (b"traceparent", b"tracestate")
-                    ]
+                    filtered = [(k, v) for (k, v) in raw_headers if k.lower() not in (b"traceparent", b"tracestate")]
                     filtered.append((b"traceparent", traceparent_bytes))
                     if tracestate_bytes:
                         filtered.append((b"tracestate", tracestate_bytes))

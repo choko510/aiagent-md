@@ -121,7 +121,9 @@ class _StubEmbeddingProvider:
         del model
         return EmbeddingCapability(self.provider_name, self.external_recipient, self.dims, 8000)
 
-    async def embed(self, model: str, text: str, *, purpose: str = "memory_search") -> tuple[list[float], dict[str, int]]:
+    async def embed(
+        self, model: str, text: str, *, purpose: str = "memory_search"
+    ) -> tuple[list[float], dict[str, int]]:
         del model, text, purpose
         self.calls += 1
         return [0.1] * self.dims, {"input_tokens": 25}
@@ -147,7 +149,9 @@ def test_known_priced_model_observed_and_estimated_budget_enforcement(
     """Known priced model classifies as OBSERVED (measured) / ESTIMATED (unmeasured) with normal budget enforcement."""
     del pg
     scope = Scope(tenant["tenantId"], tenant["userId"], tenant["workspaceId"])
-    oa_measured = _StubModelProvider("openai", external_recipient=True, report_usage=True, input_tokens=1000, output_tokens=500)
+    oa_measured = _StubModelProvider(
+        "openai", external_recipient=True, report_usage=True, input_tokens=1000, output_tokens=500
+    )
     rates = {"gpt-4o": RouteRates(1_000_000, 2_000_000, observed_at="2026-12-01T00:00:00Z", source="catalog")}
 
     gw = ModelGateway(

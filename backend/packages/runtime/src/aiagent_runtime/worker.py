@@ -953,6 +953,7 @@ def main() -> None:
 
     validate_fault_injection_config()
     from aiagent_core.telemetry import configure_telemetry
+
     configure_telemetry(service_name="aiagent-worker")
     import sys
 
