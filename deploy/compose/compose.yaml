@@ -157,6 +157,8 @@ services:
       AIAGENT_LOGIN_PASSWORDS_FILE: /run/secrets/login_passwords
       AIAGENT_MEMORY_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/memory.jsonl
       AIAGENT_MEMORY_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
     volumes:
       - memory_tombstones:/var/lib/aiagent/memory-tombstones
     entrypoint: ["sh", "-c", "python -m aiagent_core.migrate up && python -m aiagent_core.admin logins && ([ -f /var/lib/aiagent/memory-tombstones/memory.jsonl ] || python -m aiagent_core.admin memory-tombstone-init)"]
@@ -248,7 +250,7 @@ services:
       migrate: {condition: service_completed_successfully}
       model-gateway: {condition: service_healthy}
       tool-gateway: {condition: service_healthy}
-    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, attestation_verify_key]
+    secrets: [runtime_dsn, checkpointer_dsn, runtime_model_rpc_key, runtime_tool_rpc_key, memory_tombstone_hmac_key, attestation_verify_key]
     environment:
       <<: *env
       AIAGENT_RUNTIME_DSN_FILE: /run/secrets/runtime_dsn
@@ -259,10 +261,13 @@ services:
       AIAGENT_TOOL_GATEWAY_ENDPOINT: tcp:tool-gateway:7102
       AIAGENT_MODEL: ${AIAGENT_MODEL:-claude-sonnet-5-5}
       AIAGENT_WORKER_CONCURRENCY: ${AIAGENT_WORKER_CONCURRENCY:-2}
+      AIAGENT_ERASURE_TOMBSTONE_LOG: /var/lib/aiagent/memory-tombstones/erasure.jsonl
+      AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE: /run/secrets/memory_tombstone_hmac_key
       AIAGENT_PRIVACY_STORAGE_DIR: /var/lib/aiagent/privacy-storage
       AIAGENT_BLOB_DIR: /var/lib/aiagent/privacy-storage
     volumes:
       - ${AIAGENT_ATTESTATION_HOST_DIR:-./attestation}:/run/aiagent/attestation:ro
+      - memory_tombstones:/var/lib/aiagent/memory-tombstones
       - privacy_storage:/var/lib/aiagent/privacy-storage
     command: ["python", "-m", "aiagent_runtime.worker"]
     deploy: {replicas: 1, resources: {limits: {cpus: "1.0", memory: 640m, pids: 256}}}

@@ -18,7 +18,7 @@ from aiagent_core.privacy import (
     PrivacyService,
 )
 from aiagent_core.resources import ResourceGovernor
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -168,9 +168,32 @@ def build_privacy_router(
     *,
     resource_governor: ResourceGovernor | None = None,
     blob_root: Path | None = None,
+    require_storage_configured: bool = False,
 ) -> APIRouter:
     """Build the `/v1/privacy` FastAPI router bound to caller `auth_scope`."""
-    router = APIRouter(prefix="/v1/privacy", tags=["privacy"])
+
+    def _guard_privacy_storage(request: Request) -> None:
+        if (
+            require_storage_configured
+            and blob_root is None
+            and request.url.path.startswith(("/v1/privacy/dsar", "/v1/privacy/erasure"))
+        ):
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "error": "PRIVACY_STORAGE_UNCONFIGURED",
+                    "message": (
+                        "Persistent shared privacy storage directory must be configured in "
+                        "production (set AIAGENT_PRIVACY_STORAGE_DIR to a non-/tmp shared mount)."
+                    ),
+                },
+            )
+
+    router = APIRouter(
+        prefix="/v1/privacy",
+        tags=["privacy"],
+        dependencies=[Depends(_guard_privacy_storage)],
+    )
     S = Annotated[Any, Depends(auth_scope)]
 
     def _service() -> PrivacyService:

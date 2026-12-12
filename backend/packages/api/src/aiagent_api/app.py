@@ -3510,24 +3510,6 @@ def create_app(
         fallback_blob_root=multimodal_blob_root,
     )
     app.state.privacy_storage_root = privacy_storage_root
-    if config.profile() == "production" and privacy_storage_root is None:
-
-        @app.middleware("http")
-        async def _privacy_storage_production_guard(request: Request, call_next: Any) -> Any:
-            if request.url.path.startswith(("/v1/privacy/dsar", "/v1/privacy/erasure")):
-                return JSONResponse(
-                    status_code=503,
-                    content={
-                        "detail": {
-                            "error": "PRIVACY_STORAGE_UNCONFIGURED",
-                            "message": (
-                                "Persistent shared privacy storage directory must be configured in "
-                                "production (set AIAGENT_PRIVACY_STORAGE_DIR to a non-/tmp shared mount)."
-                            ),
-                        }
-                    },
-                )
-            return await call_next(request)
 
     from .privacy_routes import build_privacy_router
 
@@ -3537,6 +3519,7 @@ def create_app(
             scope,
             resource_governor=governor,
             blob_root=privacy_storage_root,
+            require_storage_configured=(config.profile() == "production"),
         )
     )
     return app

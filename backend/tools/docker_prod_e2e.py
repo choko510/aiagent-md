@@ -1528,12 +1528,15 @@ class ProdComposeE2EHarness:
             )
 
         # R17-02: Cross-container Privacy Shared Storage check (API queues -> runtime worker writes -> API downloads)
-        dsar_headers = {"Authorization": f"Bearer {self.bearer_token}"}
+        dsar_headers = {
+            "Authorization": f"Bearer {self.bearer_token}",
+            "Content-Type": "application/json",
+        }
         dsar_code, _, dsar_body = _http_request(
             f"{self.base_url}/v1/privacy/dsar/export",
             method="POST",
             headers=dsar_headers,
-            body={"subjectType": "user", "asyncMode": True},
+            body=json.dumps({"subjectType": "user", "asyncMode": True}).encode("utf-8"),
         )
         if dsar_code != 200:
             raise RuntimeError(

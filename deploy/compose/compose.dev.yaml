@@ -24,7 +24,7 @@ services:
   relay: {image: "aiagent/all:${TAG:-dev}", environment: {AIAGENT_PROFILE: development}, volumes: !reset []}
   runtime:
     image: "aiagent/all:${TAG:-dev}"
-    volumes: !override ["privacy_storage:/var/lib/aiagent/privacy-storage"]
+    volumes: !override ["memory_tombstones:/var/lib/aiagent/memory-tombstones", "privacy_storage:/var/lib/aiagent/privacy-storage"]
     environment: {AIAGENT_PROFILE: development, AIAGENT_MODEL: fake-gateway}
     deploy: {replicas: 1}
   model-gateway:
