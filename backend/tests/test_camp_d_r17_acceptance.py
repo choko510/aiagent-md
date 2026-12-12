@@ -917,7 +917,7 @@ def test_r17_05_searxng_compose_and_settings_hardening() -> None:
     settings_txt = (repo_root / "deploy/compose/searxng/settings.yml").read_text(encoding="utf-8")
 
     assert ":latest" not in compose_txt
-    assert "searxng/searxng:2025." in compose_txt
+    assert "searxng/searxng:2026." in compose_txt
     assert "ephemeral-secret" not in compose_txt
     assert "AIAGENT_SEARXNG_SECRET:?" in compose_txt
     assert "read_only: true" in compose_txt

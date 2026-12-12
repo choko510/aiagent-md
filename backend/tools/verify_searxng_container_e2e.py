@@ -205,7 +205,7 @@ def main() -> int:
             allow_private_addrs=frozenset({"127.0.0.1"}),
             require_proxy=False,
         )
-        search_res = asyncio.run(router.search(SearchRequest(query="python", count=3)))
+        search_res = asyncio.run(router.search(SearchRequest(query="python", result_count=3)))
         results = search_res.get("results") if isinstance(search_res, dict) else getattr(search_res, "results", None)
         provider_used = (
             search_res.get("provider") if isinstance(search_res, dict) else getattr(search_res, "provider_used", None)
