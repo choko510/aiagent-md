@@ -55,6 +55,7 @@ class RuntimeWorker:
         lease_s: float = 30.0,
         poll_s: float = 0.5,
         governor: ResourceGovernor | None = None,
+        privacy_storage_root: Path | None = None,
     ) -> None:
         self.db, self.runtime, self.worker_id = db, runtime, worker_id
         self.queue = QueuePort(db)
@@ -75,8 +76,12 @@ class RuntimeWorker:
         self._next_goal_reconcile_mono = 0.0
         self._privacy_maintenance_interval_s = float(os.environ.get("AIAGENT_PRIVACY_MAINTENANCE_INTERVAL_S", "60"))
         self._next_privacy_maintenance_mono = 0.0
-        raw_blob_root = os.environ.get("AIAGENT_PRIVACY_BLOB_ROOT", "").strip()
-        self._privacy_blob_root: Path | None = Path(raw_blob_root) if raw_blob_root else None
+        from aiagent_core.privacy_storage import resolve_privacy_storage_root
+
+        self._privacy_blob_root: Path | None = resolve_privacy_storage_root(
+            profile=config.profile(),
+            fallback_blob_root=privacy_storage_root,
+        )
 
     async def _maybe_reconcile_goals(self, *, force: bool = False) -> int:
         import time
@@ -97,24 +102,62 @@ class RuntimeWorker:
             )
             return 0
 
+    @property
+    def privacy_storage_root(self) -> Path | None:
+        return self._privacy_blob_root
+
     def run_scheduled_privacy_maintenance(
         self,
         *,
         blob_root: Path | None = None,
         batch_limit: int = 500,
         max_items: int = 20,
+        now: datetime | None = None,
     ) -> dict[str, int]:
-        """Process queued/expired DSAR exports, partial/retryable erasures, and opt-in retention GC (R16-05)."""
+        """Process queued/expired DSAR exports, erasures, retention GC, and expired DSAR file GC (R16-05, R17-02)."""
         from aiagent_core.privacy import PrivacyService
+        from aiagent_core.privacy_storage import (
+            PrivacyStorageUnconfiguredError,
+            gc_expired_privacy_exports,
+            is_ephemeral_temp_path,
+            resolve_privacy_storage_root,
+        )
+
+        eff_profile = config.profile()
+        if blob_root is not None:
+            resolved_explicit = Path(blob_root).expanduser().resolve()
+            if eff_profile == "production" and is_ephemeral_temp_path(resolved_explicit):
+                raise PrivacyStorageUnconfiguredError(
+                    f"Privacy shared storage ({blob_root!s}) points to ephemeral temporary storage, "
+                    "which is prohibited in production."
+                )
+            effective_root: Path | None = resolved_explicit
+        else:
+            effective_root = self._privacy_blob_root
+            if effective_root is None:
+                effective_root = resolve_privacy_storage_root(profile=eff_profile)
+
+        if eff_profile == "production" and effective_root is None:
+            raise PrivacyStorageUnconfiguredError(
+                "Privacy shared storage directory is not configured in production; "
+                "set AIAGENT_PRIVACY_STORAGE_DIR (or AIAGENT_MULTIMODAL_BLOB_DIR / AIAGENT_BLOB_DIR) "
+                "to a persistent shared non-/tmp mount."
+            )
 
         svc = PrivacyService(self.db)
-        return svc.run_scheduled_maintenance(
+        summary = svc.run_scheduled_maintenance(
             worker_id=self.worker_id,
-            blob_root=blob_root if blob_root is not None else self._privacy_blob_root,
+            blob_root=effective_root,
             resource_governor=self.governor,
             batch_limit=batch_limit,
             max_items=max_items,
+            now=now,
         )
+        gc_stats = gc_expired_privacy_exports(self.db, effective_root, now=now)
+        summary["expiredArtifactsDeleted"] = gc_stats["filesDeleted"]
+        summary["expiredJobsCollected"] = gc_stats["jobsUpdated"]
+        summary["errors"] = int(summary.get("errors", 0)) + int(gc_stats.get("errors", 0))
+        return summary
 
     async def _maybe_run_privacy_maintenance(self, *, force: bool = False) -> dict[str, int]:
         import time

@@ -1024,7 +1024,13 @@ class XAutonomousMonitorService:
         owner_id: str | None = None,
         workspace_id: str | None = None,
     ) -> list[XMonitorSubscription]:
-        subs = self._store.list_subscriptions()
+        if tenant_id is not None:
+            try:
+                subs = self._store.list_subscriptions(tenant_id=tenant_id)  # type: ignore[call-arg]
+            except TypeError:
+                subs = self._store.list_subscriptions()
+        else:
+            subs = self._store.list_subscriptions()
         if tenant_id is not None:
             subs = [sub for sub in subs if sub.tenant_id == tenant_id]
         if owner_id is not None:

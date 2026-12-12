@@ -571,9 +571,13 @@ def test_r11_full_product_parity_real_chromium_and_pg15(
             page.click("button[data-workspace-tab='marketplace']")
             page.wait_for_selector("#v8-marketplace-view", timeout=10_000)
             page.fill("#v8-mkt-query", "github")
-            with page.expect_response(lambda r: "/v1/marketplace/items" in r.url, timeout=15_000) as mkt_resp:
+            with page.expect_response(
+                lambda r: "/v1/marketplace/items" in r.url and "q=github" in r.url,
+                timeout=15_000,
+            ) as mkt_resp:
                 page.click("#v8-mkt-search-form button[type='submit']")
             assert mkt_resp.value.status == 200, f"Marketplace search failed: {mkt_resp.value.status}"
+            page.wait_for_selector("#v8-mkt-query[value='github']", timeout=10_000)
             assert page.locator("#v8-marketplace-view").is_visible()
             assert page.locator("#v8-marketplace-view .v8-error-banner").count() == 0
             passed_flows.add("R11-MARKETPLACE-CATALOG-SEARCH")

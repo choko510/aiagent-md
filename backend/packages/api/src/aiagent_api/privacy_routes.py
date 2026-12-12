@@ -351,10 +351,10 @@ def build_privacy_router(
         return JSONResponse(status_code=status_code, content=result)
 
     @router.post("/erasure/{job_id}/resume")
-    def resume_erasure(job_id: str, s: S) -> dict[str, Any]:
+    def resume_erasure(job_id: str, s: S) -> JSONResponse:
         svc = _service()
         try:
-            return svc.resume_erasure_job(
+            result = svc.resume_erasure_job(
                 str(s.tenant_id),
                 job_id,
                 str(s.user_id),
@@ -363,6 +363,8 @@ def build_privacy_router(
             )
         except PrivacyError as exc:
             raise _http_error(exc) from exc
+        status_code = 409 if result.get("blockedByLegalHold") else 200
+        return JSONResponse(status_code=status_code, content=result)
 
     # ------------------------------------------------------------------
     # R16-05 — Legal Holds

@@ -9900,14 +9900,17 @@ pub mod wasm_net {
     }
 
     pub fn spawn_refresh_marketplace(with_ctrl: ControllerAccessor, patch_ui: fn()) {
+        let mut epoch = 0u64;
+        let mut req_gen = 0u64;
+        with_ctrl(&mut |c| {
+            epoch = c.state.session.scope.session_epoch;
+            req_gen = c.state.workspace.active_request_generation;
+        });
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
             };
-            let mut epoch = 0u64;
-            with_ctrl(&mut |c| {
-                epoch = c.state.session.scope.session_epoch;
-            });
+            let mut still_current = true;
             for (route, kind) in [
                 (
                     client_transport::routes::ROUTE_MARKETPLACE_CATALOG,
@@ -9927,8 +9930,12 @@ pub mod wasm_net {
                         "catalog" => {
                             let items = crate::workspace_hub::parse_marketplace_catalog_json(&raw);
                             with_ctrl(&mut |c| {
-                                if c.state.session.scope.session_epoch == epoch {
+                                if c.state.session.scope.session_epoch == epoch
+                                    && c.state.workspace.active_request_generation == req_gen
+                                {
                                     c.state.workspace.marketplace_items = items.clone();
+                                } else {
+                                    still_current = false;
                                 }
                             });
                         }
@@ -9938,15 +9945,25 @@ pub mod wasm_net {
                             ) {
                                 Ok(skills) => {
                                     with_ctrl(&mut |c| {
-                                        if c.state.session.scope.session_epoch == epoch {
+                                        if c.state.session.scope.session_epoch == epoch
+                                            && c.state.workspace.active_request_generation
+                                                == req_gen
+                                        {
                                             c.state.workspace.installed_skills = skills.clone();
+                                        } else {
+                                            still_current = false;
                                         }
                                     });
                                 }
                                 Err(err) => {
                                     with_ctrl(&mut |c| {
-                                        if c.state.session.scope.session_epoch == epoch {
+                                        if c.state.session.scope.session_epoch == epoch
+                                            && c.state.workspace.active_request_generation
+                                                == req_gen
+                                        {
                                             c.state.workspace.error_banner = Some(err.to_string());
+                                        } else {
+                                            still_current = false;
                                         }
                                     });
                                 }
@@ -9956,15 +9973,25 @@ pub mod wasm_net {
                             match crate::workspace_contracts::parse_mcp_providers_response(&raw) {
                                 Ok(providers) => {
                                     with_ctrl(&mut |c| {
-                                        if c.state.session.scope.session_epoch == epoch {
+                                        if c.state.session.scope.session_epoch == epoch
+                                            && c.state.workspace.active_request_generation
+                                                == req_gen
+                                        {
                                             c.state.workspace.mcp_providers = providers.clone();
+                                        } else {
+                                            still_current = false;
                                         }
                                     });
                                 }
                                 Err(err) => {
                                     with_ctrl(&mut |c| {
-                                        if c.state.session.scope.session_epoch == epoch {
+                                        if c.state.session.scope.session_epoch == epoch
+                                            && c.state.workspace.active_request_generation
+                                                == req_gen
+                                        {
                                             c.state.workspace.error_banner = Some(err.to_string());
+                                        } else {
+                                            still_current = false;
                                         }
                                     });
                                 }
@@ -9972,9 +9999,19 @@ pub mod wasm_net {
                         }
                         _ => {}
                     }
+                    if !still_current {
+                        return;
+                    }
                 }
             }
-            patch_ui();
+            let mut should_patch = false;
+            with_ctrl(&mut |c| {
+                should_patch = c.state.session.scope.session_epoch == epoch
+                    && c.state.workspace.active_request_generation == req_gen;
+            });
+            if should_patch {
+                patch_ui();
+            }
         });
     }
 
@@ -13922,19 +13959,19 @@ pub mod wasm_net {
         with_ctrl: ControllerAccessor,
         patch_ui: fn(),
     ) {
+        let mut epoch = 0u64;
+        let mut req_gen = 0u64;
+        with_ctrl(&mut |c| {
+            epoch = c.state.session.scope.session_epoch;
+            req_gen = c.state.workspace.bump_request_generation();
+            c.state.workspace.marketplace_query = query.clone();
+            c.state.workspace.marketplace_source_filter = source.clone();
+            c.state.workspace.marketplace_kind_filter = kind.clone();
+        });
         spawn_local(async move {
             let Ok(origin) = app_origin() else {
                 return;
             };
-            let mut epoch = 0u64;
-            let mut req_gen = 0u64;
-            with_ctrl(&mut |c| {
-                epoch = c.state.session.scope.session_epoch;
-                req_gen = c.state.workspace.bump_request_generation();
-                c.state.workspace.marketplace_query = query.clone();
-                c.state.workspace.marketplace_source_filter = source.clone();
-                c.state.workspace.marketplace_kind_filter = kind.clone();
-            });
             let mut qs = Vec::new();
             if !query.is_empty() {
                 qs.push(format!("q={}", js_sys::encode_uri_component(&query)));
@@ -13981,7 +14018,14 @@ pub mod wasm_net {
                     }
                 });
             }
-            patch_ui();
+            let mut should_patch = false;
+            with_ctrl(&mut |c| {
+                should_patch = c.state.session.scope.session_epoch == epoch
+                    && c.state.workspace.active_request_generation == req_gen;
+            });
+            if should_patch {
+                patch_ui();
+            }
         });
     }
 

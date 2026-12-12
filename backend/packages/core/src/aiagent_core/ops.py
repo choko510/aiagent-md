@@ -4314,6 +4314,11 @@ def restore(
     encryption_key: bytes | None = None,
     keyring: dict[str, bytes] | None = None,
     active_key_id: str = "k1",
+    tombstone_log_path: Path | None = None,
+    tombstone_hmac_key: bytes | str | None = None,
+    blob_root: Path | None = None,
+    restore_artifact_dirs: Mapping[str, Path] | list[Path] | None = None,
+    require_tombstone_log: bool = False,
 ) -> dict[str, Any]:
     """Verify manifest integrity, restore into an isolated target DB, and force post-restore quarantine (DEP-05)."""
     if not ack_isolated_target:
@@ -4356,6 +4361,26 @@ def restore(
         actual_mac = _backup_manifest_hmac(hmac_secret, manifest_raw_bytes)
         if not hmac.compare_digest(expected_mac, actual_mac):
             raise OpsError("restore refused: manifest.hmac mismatch (tampered manifest or wrong key)")
+
+    # R17-03: Pre-flight verification of external erasure tombstone ledger (fail-closed before mutating target DB)
+    env_tomb_log = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip()
+    eff_tombstone_log: Path | None = (
+        Path(tombstone_log_path) if tombstone_log_path is not None else (Path(env_tomb_log) if env_tomb_log else None)
+    )
+    eff_tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = (
+        tombstone_hmac_key if tombstone_hmac_key is not None else (resolved_keyring if resolved_keyring else None)
+    )
+    if eff_tombstone_log is not None or require_tombstone_log:
+        from . import privacy as _privacy
+
+        if eff_tombstone_log is None:
+            raise OpsError("restore refused: external erasure tombstone log is required but not configured")
+        try:
+            _privacy.ErasureTombstoneLog(eff_tombstone_log, hmac_key=eff_tombstone_hmac_key).read_verified(
+                require_exists=require_tombstone_log
+            )
+        except _privacy.PrivacyError as exc:
+            raise OpsError(f"restore refused: erasure tombstone log verification failed: {exc.message}") from exc
 
     _temp_decrypt_dir: tempfile.TemporaryDirectory[str] | None = None
     try:
@@ -4517,6 +4542,35 @@ def restore(
             ).fetchone()
             unknown_cnt = int(unknown_effects["n"]) if unknown_effects else 0
 
+        # R17-03: Post-restore erasure tombstone reconciliation BEFORE service resume (fail-closed)
+        erasure_reconciliation: dict[str, Any] | None = None
+        if eff_tombstone_log is not None or require_tombstone_log:
+            from . import privacy as _privacy
+
+            recon_blob_roots: list[Path] = []
+            if blob_root is not None:
+                recon_blob_roots.append(Path(blob_root))
+            if restore_artifact_dirs is not None:
+                if isinstance(restore_artifact_dirs, Mapping):
+                    recon_blob_roots.extend(Path(p) for p in restore_artifact_dirs.values())
+                else:
+                    recon_blob_roots.extend(Path(p) for p in restore_artifact_dirs)
+            if artifact_restore_dir is not None and artifact_restore_dir.is_dir():
+                recon_blob_roots.append(artifact_restore_dir)
+                for child in sorted(artifact_restore_dir.iterdir()):
+                    if child.is_dir():
+                        recon_blob_roots.append(child)
+            try:
+                erasure_reconciliation = _privacy.reapply_erasure_tombstones(
+                    target_dsn,
+                    tombstone_log_path=eff_tombstone_log,
+                    hmac_key=eff_tombstone_hmac_key,
+                    blob_root=recon_blob_roots or None,
+                    require_log=require_tombstone_log,
+                )
+            except Exception as exc:
+                raise OpsError(f"restore refused: erasure tombstone reconciliation failed: {exc}") from exc
+
         report = {
             "kind": "ops_restore",
             "backupId": manifest["backupId"],
@@ -4531,6 +4585,8 @@ def restore(
                 "Reconcile UNKNOWN side effects and run `aiagent-admin memory-reconcile` before `aiagent-admin adopt-runs`."
             ),
         }
+        if erasure_reconciliation is not None:
+            report["erasureReconciliation"] = erasure_reconciliation
         _record_ops_audit(paths, "restore", report)
         assert_secret_free_payload(report)
         return report

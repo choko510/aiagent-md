@@ -14,6 +14,7 @@ Implements:
 
 from __future__ import annotations
 
+import contextlib
 import gzip
 import hashlib
 import hmac
@@ -21,7 +22,9 @@ import json
 import os
 import re
 import secrets
+import sys
 import tempfile
+import threading
 import uuid
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import asdict, dataclass
@@ -84,6 +87,17 @@ VALID_JOB_STATUSES: frozenset[str] = frozenset(
 VALID_RETENTION_CATEGORIES: frozenset[str] = frozenset(
     {"messages", "runs", "domain_events", "artifacts", "memories", "audit_logs", "privacy_jobs"}
 )
+SUPPORTED_RETENTION_CATEGORY_TARGETS: dict[str, tuple[str, ...]] = {
+    "messages": ("agent.ui_messages", "agent.ui_notes"),
+    "artifacts": (
+        "agent.web_extraction_artifacts",
+        "agent.generated_artifacts",
+        "agent.mmi_artifacts",
+    ),
+    "memories": ("agent.memory_records",),
+}
+SUPPORTED_RETENTION_CATEGORIES: frozenset[str] = frozenset(SUPPORTED_RETENTION_CATEGORY_TARGETS.keys())
+RETAINED_NON_DELETABLE_CATEGORIES: frozenset[str] = VALID_RETENTION_CATEGORIES - SUPPORTED_RETENTION_CATEGORIES
 VALID_SCOPE_PROPAGATIONS: frozenset[str] = frozenset({"cascade", "strict"})
 PRIVACY_ADMIN_ROLES: frozenset[str] = frozenset({"admin", "owner", "compliance", "system"})
 
@@ -168,6 +182,20 @@ class PrivacyLegalHoldBlockedError(PrivacyConflictError):
             detail={"activeLegalHolds": holds},
         )
         self.holds = holds
+
+
+class ErasureTombstoneError(PrivacyError):
+    """Fail-closed error raised when external erasure tombstone ledger verification or reconciliation fails."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        http_status: int = 500,
+        detail: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(code, message, http_status=http_status, detail=detail)
 
 
 # ---------------------------------------------------------------------------
@@ -714,6 +742,18 @@ ERASABLE_STORE_IDS: frozenset[str] = frozenset(
         "blob_store_artifacts",
     }
 )
+DB_ERASABLE_STORE_IDS: tuple[str, ...] = (
+    "pg_ui_messages",
+    "pg_ui_notes",
+    "pg_web_extraction_artifacts",
+    "pg_generated_artifacts",
+    "pg_mmi_artifacts",
+    "pg_memory_records",
+    "pg_memory_semantic_vectors",
+)
+RETAINED_WITH_JUSTIFICATION_STORE_IDS: tuple[str, ...] = tuple(
+    entry.store_id for entry in PRIVACY_DATA_INVENTORY if entry.erasure_mode == "retain_with_justification"
+)
 
 
 def get_privacy_inventory() -> list[dict[str, Any]]:
@@ -1081,6 +1121,296 @@ def _discover_subject_blobs(
 
 
 # ---------------------------------------------------------------------------
+# R17-03 — Independent External Erasure Tombstone Ledger (HMAC-SHA256)
+# ---------------------------------------------------------------------------
+
+_ERASURE_TOMBSTONE_LOCAL_LOCKS: dict[str, threading.RLock] = {}
+_ERASURE_TOMBSTONE_LOCAL_LOCKS_GUARD = threading.Lock()
+_TOMBSTONE_REQUIRED_FIELDS: frozenset[str] = frozenset(
+    {
+        "tombstoneId",
+        "tenantId",
+        "subjectType",
+        "subjectId",
+        "jobId",
+        "receiptSha256",
+        "erasedAt",
+        "stores",
+        "hmac",
+    }
+)
+
+
+def _is_production_profile() -> bool:
+    return os.environ.get("AIAGENT_PROFILE", "").strip().lower() == "production"
+
+
+def _resolve_tombstone_log_path(tombstone_log_path: str | Path | None = None) -> Path | None:
+    if tombstone_log_path is not None:
+        raw = str(tombstone_log_path).strip()
+        return Path(raw) if raw else None
+    env_val = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_LOG", "").strip()
+    return Path(env_val) if env_val else None
+
+
+def _parse_hmac_key_material(raw: str) -> bytes:
+    cleaned = raw.strip()
+    if len(cleaned) == 64:
+        try:
+            return bytes.fromhex(cleaned)
+        except ValueError as exc:
+            raise ErasureTombstoneError(
+                "TOMBSTONE_HMAC_KEY_INVALID",
+                "Invalid 64-character hex erasure tombstone HMAC key",
+            ) from exc
+    return hashlib.sha256(cleaned.encode("utf-8")).digest()
+
+
+def _resolve_tombstone_hmac_keys(
+    hmac_key: bytes | str | Mapping[str, bytes] | None = None,
+) -> tuple[bytes | None, list[bytes]]:
+    """Resolve `(primary_signing_key, candidate_verification_keys)` from explicit arg, env, or backup keyring."""
+    candidates: list[bytes] = []
+
+    def _add_key(k: bytes) -> None:
+        if k not in candidates:
+            candidates.append(k)
+
+    if hmac_key is not None:
+        if isinstance(hmac_key, bytes | bytearray):
+            if not hmac_key:
+                raise ErasureTombstoneError("TOMBSTONE_HMAC_KEY_INVALID", "Erasure tombstone HMAC key cannot be empty")
+            _add_key(bytes(hmac_key))
+        elif isinstance(hmac_key, str):
+            if not hmac_key.strip():
+                raise ErasureTombstoneError("TOMBSTONE_HMAC_KEY_INVALID", "Erasure tombstone HMAC key cannot be empty")
+            _add_key(_parse_hmac_key_material(hmac_key))
+        elif isinstance(hmac_key, Mapping):
+            for v in hmac_key.values():
+                if isinstance(v, bytes | bytearray) and v:
+                    _add_key(bytes(v))
+                elif isinstance(v, str) and v.strip():
+                    _add_key(_parse_hmac_key_material(v))
+        else:
+            raise ErasureTombstoneError("TOMBSTONE_HMAC_KEY_INVALID", "Unsupported erasure tombstone HMAC key type")
+
+    env_key = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY", "").strip()
+    if not env_key:
+        env_key_file = os.environ.get("AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY_FILE", "").strip()
+        if env_key_file:
+            kf = Path(env_key_file)
+            if not kf.is_file():
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_HMAC_KEY_MISSING",
+                    f"Erasure tombstone HMAC key file not found: {env_key_file}",
+                )
+            env_key = kf.read_text(encoding="utf-8").strip()
+    if env_key:
+        _add_key(_parse_hmac_key_material(env_key))
+
+    # Fallback to backup keyring HMAC keys (same env conventions as ops.py)
+    raw_backup_keys = os.environ.get("AIAGENT_BACKUP_KEYS", "").strip()
+    if raw_backup_keys:
+        try:
+            parsed = json.loads(raw_backup_keys)
+            if isinstance(parsed, dict) and isinstance(parsed.get("keys"), dict):
+                active_id = str(parsed.get("active") or "")
+                keys_map = parsed["keys"]
+                if active_id and active_id in keys_map:
+                    _add_key(bytes.fromhex(str(keys_map[active_id]).strip()))
+                for k_val in keys_map.values():
+                    _add_key(bytes.fromhex(str(k_val).strip()))
+        except (ValueError, KeyError, TypeError) as exc:
+            raise ErasureTombstoneError(
+                "TOMBSTONE_HMAC_KEY_INVALID",
+                f"Invalid AIAGENT_BACKUP_KEYS JSON for erasure tombstone HMAC: {type(exc).__name__}",
+            ) from exc
+
+    raw_single = (
+        os.environ.get("AIAGENT_BACKUP_ENCRYPTION_KEY", "").strip() or os.environ.get("AIAGENT_BACKUP_KEY", "").strip()
+    )
+    if not raw_single:
+        b_file = (
+            os.environ.get("AIAGENT_BACKUP_ENCRYPTION_KEY_FILE", "").strip()
+            or os.environ.get("AIAGENT_BACKUP_KEY_FILE", "").strip()
+        )
+        if b_file and Path(b_file).is_file():
+            raw_single = Path(b_file).read_text(encoding="utf-8").strip()
+    if raw_single:
+        _add_key(_parse_hmac_key_material(raw_single))
+
+    if not candidates:
+        if _is_production_profile():
+            raise ErasureTombstoneError(
+                "TOMBSTONE_HMAC_KEY_MISSING",
+                "Production profile requires AIAGENT_ERASURE_TOMBSTONE_HMAC_KEY or backup keyring HMAC key",
+            )
+        return None, []
+    return candidates[0], candidates
+
+
+class ErasureTombstoneLog:
+    """Append-only HMAC-SHA256 authenticated external ledger for restore-safe erasure tombstones."""
+
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        hmac_key: bytes | str | Mapping[str, bytes] | None = None,
+    ) -> None:
+        self.path = Path(path)
+        self.lock_path = Path(f"{self.path}.lock")
+        self._hmac_key = hmac_key
+
+    @contextlib.contextmanager
+    def _lock(self) -> Iterator[None]:
+        lock_key = str(self.lock_path.resolve())
+        with _ERASURE_TOMBSTONE_LOCAL_LOCKS_GUARD:
+            local_lock = _ERASURE_TOMBSTONE_LOCAL_LOCKS.setdefault(lock_key, threading.RLock())
+        with local_lock:
+            self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+            with self.lock_path.open("a+b") as fh:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fh.seek(0)
+                    if self.lock_path.stat().st_size == 0:
+                        fh.write(b"\0")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+                    try:
+                        yield
+                    finally:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                    try:
+                        yield
+                    finally:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+    @staticmethod
+    def _canonical_bytes(payload: Mapping[str, Any]) -> bytes:
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @classmethod
+    def _mac(cls, payload: Mapping[str, Any], key: bytes | None) -> str:
+        raw = cls._canonical_bytes(payload)
+        if key is None:
+            return hashlib.sha256(raw).hexdigest()
+        return hmac.new(key, raw, hashlib.sha256).hexdigest()
+
+    def append(
+        self,
+        *,
+        tenant_id: str,
+        subject_type: str,
+        subject_id: str,
+        job_id: str,
+        receipt_sha256: str,
+        erased_at: str,
+        stores: Iterable[str],
+        tombstone_id: str | None = None,
+    ) -> dict[str, Any]:
+        primary_key, _ = _resolve_tombstone_hmac_keys(self._hmac_key)
+        body: dict[str, Any] = {
+            "tombstoneId": tombstone_id or uuid7(),
+            "tenantId": _validate_uuid(tenant_id, "tenant_id"),
+            "subjectType": _validate_subject_type(subject_type),
+            "subjectId": _validate_uuid(subject_id, "subject_id"),
+            "jobId": _validate_uuid(job_id, "job_id"),
+            "receiptSha256": str(receipt_sha256),
+            "erasedAt": str(erased_at),
+            "stores": sorted({str(s) for s in stores if str(s).strip()}),
+        }
+        entry = {**body, "hmac": self._mac(body, primary_key)}
+        line = json.dumps(entry, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n"
+        with self._lock():
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            with self.path.open("ab") as fh:
+                fh.write(line.encode("utf-8"))
+                fh.flush()
+                os.fsync(fh.fileno())
+        return entry
+
+    def read_verified(self, *, require_exists: bool = False) -> list[dict[str, Any]]:
+        if not self.path.exists():
+            if require_exists:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_MISSING",
+                    f"External erasure tombstone log not found: {self.path}",
+                )
+            return []
+        if not self.path.is_file():
+            raise ErasureTombstoneError(
+                "TOMBSTONE_LOG_INVALID",
+                f"External erasure tombstone log path is not a regular file: {self.path}",
+            )
+
+        _, candidate_keys = _resolve_tombstone_hmac_keys(self._hmac_key)
+        entries: list[dict[str, Any]] = []
+        with self._lock():
+            raw_text = self.path.read_text(encoding="utf-8")
+
+        for lineno, line in enumerate(raw_text.splitlines(), 1):
+            if not line.strip():
+                continue
+            try:
+                raw_obj = json.loads(line)
+            except ValueError as exc:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_CORRUPT",
+                    f"External erasure tombstone log line {lineno} is not valid JSON",
+                ) from exc
+            if not isinstance(raw_obj, dict):
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_CORRUPT",
+                    f"External erasure tombstone log line {lineno} must be a JSON object",
+                )
+            missing = _TOMBSTONE_REQUIRED_FIELDS - set(raw_obj.keys())
+            if missing:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_SCHEMA_INVALID",
+                    f"External erasure tombstone log line {lineno} missing fields: {sorted(missing)}",
+                )
+            if not isinstance(raw_obj["stores"], list) or not all(isinstance(s, str) for s in raw_obj["stores"]):
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_SCHEMA_INVALID",
+                    f"External erasure tombstone log line {lineno} has invalid 'stores' list",
+                )
+            try:
+                _validate_uuid(str(raw_obj["tombstoneId"]), "tombstoneId")
+                _validate_uuid(str(raw_obj["tenantId"]), "tenantId")
+                _validate_subject_type(str(raw_obj["subjectType"]))
+                _validate_uuid(str(raw_obj["subjectId"]), "subjectId")
+                _validate_uuid(str(raw_obj["jobId"]), "jobId")
+            except PrivacyValidationError as exc:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_LOG_SCHEMA_INVALID",
+                    f"External erasure tombstone log line {lineno} schema error: {exc.message}",
+                ) from exc
+
+            presented_mac = str(raw_obj["hmac"])
+            body = {k: v for k, v in raw_obj.items() if k != "hmac"}
+            if candidate_keys:
+                verified = any(hmac.compare_digest(presented_mac, self._mac(body, k)) for k in candidate_keys)
+            else:
+                verified = hmac.compare_digest(presented_mac, self._mac(body, None))
+            if not verified:
+                raise ErasureTombstoneError(
+                    "TOMBSTONE_HMAC_MISMATCH",
+                    f"External erasure tombstone log HMAC verification failed at line {lineno}",
+                )
+            entries.append(raw_obj)
+        return entries
+
+
+# ---------------------------------------------------------------------------
 # PrivacyService
 # ---------------------------------------------------------------------------
 
@@ -1218,7 +1548,7 @@ class PrivacyService:
     ) -> list[dict[str, Any]]:
         """Find non-released, non-expired legal holds blocking `(subject_type, subject_id)` with scope propagation."""
         effective_now = _ensure_utc(now)
-        lock_sql = " FOR SHARE" if for_share else ""
+        lock_sql = " FOR SHARE" if (for_share and _can_query_table(conn, "agent.privacy_legal_holds", "UPDATE")) else ""
         rows = conn.execute(
             f"""
             SELECT {_HOLD_SELECT_COLS}
@@ -2816,6 +3146,470 @@ class PrivacyService:
             ),
         )
 
+    def _verify_db_erasure_stores(
+        self,
+        conn: psycopg.Connection[Row],
+        tenant_id: str,
+        subject_type: SubjectType,
+        subject_id: str,
+    ) -> dict[str, int]:
+        """Query live residual row counts across all 7 erasable PostgreSQL target stores."""
+        residual: dict[str, int] = {store_id: 0 for store_id in DB_ERASABLE_STORE_IDS}
+        owner_ids = self._resolve_owner_user_ids(conn, tenant_id, subject_type, subject_id)
+        ws_filter = " AND workspace_id = %s" if subject_type == "workspace" else ""
+        ws_args: tuple[Any, ...] = (subject_id,) if subject_type == "workspace" else ()
+
+        for oid in owner_ids:
+            conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (oid,))
+            vr_m = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                (tenant_id, oid, *ws_args),
+            ).fetchone()
+            residual["pg_ui_messages"] += int(vr_m["cnt"]) if vr_m else 0
+
+            vr_n = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                (tenant_id, oid, *ws_args),
+            ).fetchone()
+            residual["pg_ui_notes"] += int(vr_n["cnt"]) if vr_n else 0
+        conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+
+        art_pred, art_extra = self._subject_predicate(subject_type, subject_id)
+        vr_w = conn.execute(
+            f"SELECT count(*) AS cnt FROM agent.web_extraction_artifacts WHERE tenant_id = %s{art_pred}",
+            (tenant_id, *art_extra),
+        ).fetchone()
+        residual["pg_web_extraction_artifacts"] = int(vr_w["cnt"]) if vr_w else 0
+
+        vr_g = conn.execute(
+            f"SELECT count(*) AS cnt FROM agent.generated_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
+            (tenant_id, *art_extra),
+        ).fetchone()
+        residual["pg_generated_artifacts"] = int(vr_g["cnt"]) if vr_g else 0
+
+        vr_mmi = conn.execute(
+            f"SELECT count(*) AS cnt FROM agent.mmi_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
+            (tenant_id, *art_extra),
+        ).fetchone()
+        residual["pg_mmi_artifacts"] = int(vr_mmi["cnt"]) if vr_mmi else 0
+
+        can_query_vectors = _can_query_table(conn, "agent.memory_semantic_vectors", "DELETE")
+        task_rows = self._list_subject_tasks(conn, tenant_id, subject_type, subject_id)
+        for trow in task_rows:
+            t_id = str(trow["id"])
+            o_id = str(trow["owner_user_id"])
+            conn.execute("SELECT set_config('aiagent.memory_tenant', %s, true)", (tenant_id,))
+            conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+            conn.execute("SELECT set_config('aiagent.memory_task', %s, true)", (t_id,))
+            vr_mem = conn.execute(
+                """
+                SELECT count(*) AS cnt FROM agent.memory_records
+                WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
+                """,
+                (tenant_id, o_id, t_id),
+            ).fetchone()
+            residual["pg_memory_records"] += int(vr_mem["cnt"]) if vr_mem else 0
+            if can_query_vectors:
+                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
+                vr_vec = conn.execute(
+                    """
+                    SELECT count(*) AS cnt FROM agent.memory_semantic_vectors
+                    WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                    """,
+                    (tenant_id, o_id, t_id),
+                ).fetchone()
+                residual["pg_memory_semantic_vectors"] += int(vr_vec["cnt"]) if vr_vec else 0
+        conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+        return residual
+
+    def _collect_subject_storage_keys(
+        self,
+        conn: psycopg.Connection[Row],
+        tenant_id: str,
+        subject_type: SubjectType,
+        subject_id: str,
+    ) -> list[str]:
+        """Collect all generated/mmi artifact storage_keys for a subject (including revoked rows)."""
+        art_pred, art_extra = self._subject_predicate(subject_type, subject_id)
+        keys: list[str] = []
+        gen_rows = conn.execute(
+            f"SELECT storage_key FROM agent.generated_artifacts WHERE tenant_id = %s{art_pred}",
+            (tenant_id, *art_extra),
+        ).fetchall()
+        keys.extend(str(r["storage_key"]) for r in gen_rows if r.get("storage_key"))
+        mmi_rows = conn.execute(
+            f"SELECT storage_key FROM agent.mmi_artifacts WHERE tenant_id = %s{art_pred}",
+            (tenant_id, *art_extra),
+        ).fetchall()
+        keys.extend(str(r["storage_key"]) for r in mmi_rows if r.get("storage_key"))
+        return sorted(set(keys))
+
+    def _execute_db_erasure_stores(
+        self,
+        conn: psycopg.Connection[Row],
+        tenant_id: str,
+        subject_type: SubjectType,
+        subject_id: str,
+        job_id: str,
+        *,
+        only_stores: set[str] | None = None,
+        record_steps: bool = True,
+        prior_steps: Mapping[str, Row] | None = None,
+    ) -> tuple[dict[str, int], dict[str, int], list[str]]:
+        """Execute DB erasure/revocation for all (or selected) erasable DB stores.
+
+        Returns `(deleted_counts_by_store_id, verified_remaining_by_store_id, storage_keys)`.
+        """
+        targets = set(DB_ERASABLE_STORE_IDS) if only_stores is None else (set(only_stores) & set(DB_ERASABLE_STORE_IDS))
+        deleted_by_store: dict[str, int] = {}
+        remaining_by_store: dict[str, int] = {}
+        storage_keys: list[str] = []
+
+        owner_ids = self._resolve_owner_user_ids(conn, tenant_id, subject_type, subject_id)
+        ws_filter = " AND workspace_id = %s" if subject_type == "workspace" else ""
+        ws_args: tuple[Any, ...] = (subject_id,) if subject_type == "workspace" else ()
+        art_pred, art_extra = self._subject_predicate(subject_type, subject_id)
+
+        def _upsert_db_step(store_id: str, delta_del: int, rem: int) -> None:
+            deleted_by_store[store_id] = delta_del
+            remaining_by_store[store_id] = rem
+            if not record_steps:
+                return
+            prev = prior_steps.get(store_id) if prior_steps else None
+            prev_del = int(prev["deleted_count"]) if prev is not None else 0
+            prev_att = int(prev["attempt_count"]) if prev is not None else 0
+            self._upsert_erasure_step(
+                conn,
+                tenant_id=tenant_id,
+                job_id=job_id,
+                store_id=store_id,
+                store_kind="postgres",
+                status="completed" if rem == 0 else "retryable",
+                attempt_count=prev_att + 1,
+                deleted_count=prev_del + delta_del,
+                verified_count=rem,
+                last_error=None if rem == 0 else "RESIDUAL_DATA_DETECTED",
+            )
+
+        if "pg_ui_messages" in targets:
+            msg_del = 0
+            msg_rem = 0
+            for oid in owner_ids:
+                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (oid,))
+                cur_m = conn.execute(
+                    f"DELETE FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                    (tenant_id, oid, *ws_args),
+                )
+                msg_del += max(0, cur_m.rowcount)
+                vr = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                    (tenant_id, oid, *ws_args),
+                ).fetchone()
+                msg_rem += int(vr["cnt"]) if vr else 0
+            _upsert_db_step("pg_ui_messages", msg_del, msg_rem)
+
+        if "pg_ui_notes" in targets:
+            note_del = 0
+            note_rem = 0
+            for oid in owner_ids:
+                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (oid,))
+                cur_n = conn.execute(
+                    f"DELETE FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                    (tenant_id, oid, *ws_args),
+                )
+                note_del += max(0, cur_n.rowcount)
+                vr = conn.execute(
+                    f"SELECT count(*) AS cnt FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
+                    (tenant_id, oid, *ws_args),
+                ).fetchone()
+                note_rem += int(vr["cnt"]) if vr else 0
+            _upsert_db_step("pg_ui_notes", note_del, note_rem)
+
+        conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+
+        if "pg_web_extraction_artifacts" in targets:
+            cur_w = conn.execute(
+                f"DELETE FROM agent.web_extraction_artifacts WHERE tenant_id = %s{art_pred}",
+                (tenant_id, *art_extra),
+            )
+            w_del = max(0, cur_w.rowcount)
+            vr_w = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.web_extraction_artifacts WHERE tenant_id = %s{art_pred}",
+                (tenant_id, *art_extra),
+            ).fetchone()
+            w_rem = int(vr_w["cnt"]) if vr_w else 0
+            _upsert_db_step("pg_web_extraction_artifacts", w_del, w_rem)
+
+        if "pg_generated_artifacts" in targets:
+            gen_revoked = conn.execute(
+                f"""
+                UPDATE agent.generated_artifacts
+                SET status = 'revoked', revoked_at = now()
+                WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}
+                RETURNING storage_key
+                """,
+                (tenant_id, *art_extra),
+            ).fetchall()
+            storage_keys.extend(str(r["storage_key"]) for r in gen_revoked if r.get("storage_key"))
+            vr_g = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.generated_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
+                (tenant_id, *art_extra),
+            ).fetchone()
+            g_rem = int(vr_g["cnt"]) if vr_g else 0
+            _upsert_db_step("pg_generated_artifacts", len(gen_revoked), g_rem)
+
+        if "pg_mmi_artifacts" in targets:
+            mmi_revoked = conn.execute(
+                f"""
+                UPDATE agent.mmi_artifacts
+                SET quarantine_state = 'revoked', revoked_at = now()
+                WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}
+                RETURNING storage_key
+                """,
+                (tenant_id, *art_extra),
+            ).fetchall()
+            storage_keys.extend(str(r["storage_key"]) for r in mmi_revoked if r.get("storage_key"))
+            vr_mmi = conn.execute(
+                f"SELECT count(*) AS cnt FROM agent.mmi_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
+                (tenant_id, *art_extra),
+            ).fetchone()
+            mmi_rem = int(vr_mmi["cnt"]) if vr_mmi else 0
+            _upsert_db_step("pg_mmi_artifacts", len(mmi_revoked), mmi_rem)
+
+        revoked_memories: list[tuple[str, str, str, int]] = []
+        task_rows: list[Row] = []
+        if "pg_memory_records" in targets or "pg_memory_semantic_vectors" in targets:
+            task_rows = self._list_subject_tasks(conn, tenant_id, subject_type, subject_id)
+
+        if "pg_memory_records" in targets:
+            mem_del = 0
+            mem_rem = 0
+            for trow in task_rows:
+                t_id = str(trow["id"])
+                o_id = str(trow["owner_user_id"])
+                conn.execute("SELECT set_config('aiagent.memory_tenant', %s, true)", (tenant_id,))
+                conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+                conn.execute("SELECT set_config('aiagent.memory_task', %s, true)", (t_id,))
+                rev_rows = conn.execute(
+                    """
+                    UPDATE agent.memory_records
+                    SET revoked_at = now(),
+                        revision = revision + 1,
+                        updated_at = now()
+                    WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
+                    RETURNING id, revision
+                    """,
+                    (tenant_id, o_id, t_id),
+                ).fetchall()
+                mem_del += len(rev_rows)
+                for rr in rev_rows:
+                    revoked_memories.append((o_id, t_id, str(rr["id"]), int(rr["revision"])))
+                vr_mem = conn.execute(
+                    """
+                    SELECT count(*) AS cnt FROM agent.memory_records
+                    WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
+                    """,
+                    (tenant_id, o_id, t_id),
+                ).fetchone()
+                mem_rem += int(vr_mem["cnt"]) if vr_mem else 0
+            _upsert_db_step("pg_memory_records", mem_del, mem_rem)
+
+        if "pg_memory_semantic_vectors" in targets:
+            vec_del = 0
+            vec_rem = 0
+            can_direct_delete_vectors = _can_query_table(conn, "agent.memory_semantic_vectors", "DELETE")
+            for trow in task_rows:
+                t_id = str(trow["id"])
+                o_id = str(trow["owner_user_id"])
+                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
+                conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+                if can_direct_delete_vectors:
+                    cur_vec = conn.execute(
+                        """
+                        DELETE FROM agent.memory_semantic_vectors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tenant_id, o_id, t_id),
+                    )
+                    vec_del += max(0, cur_vec.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_cursors", "DELETE"):
+                        cur_ic = conn.execute(
+                            """
+                            DELETE FROM agent.memory_index_cursors
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                            """,
+                            (tenant_id, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_ic.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_jobs", "DELETE"):
+                        cur_ij = conn.execute(
+                            """
+                            DELETE FROM agent.memory_index_jobs
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                            """,
+                            (tenant_id, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_ij.rowcount)
+                    vr_vec = conn.execute(
+                        """
+                        SELECT count(*) AS cnt FROM agent.memory_semantic_vectors
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tenant_id, o_id, t_id),
+                    ).fetchone()
+                    vec_rem += int(vr_vec["cnt"]) if vr_vec else 0
+                else:
+                    if _can_query_table(conn, "agent.memory_index_jobs", "UPDATE"):
+                        cur_cancel = conn.execute(
+                            """
+                            UPDATE agent.memory_index_jobs
+                            SET status = 'rejected_stale',
+                                last_error_code = 'PRIVACY_ERASURE',
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                completed_at = now(),
+                                updated_at = now()
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                              AND job_kind IN ('upsert', 'reindex')
+                              AND status IN ('pending', 'processing')
+                            """,
+                            (tenant_id, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_cancel.rowcount)
+                    if _can_query_table(conn, "agent.memory_index_cursors", "UPDATE"):
+                        cur_cur = conn.execute(
+                            """
+                            UPDATE agent.memory_index_cursors
+                            SET rebuild_requested_at = now(),
+                                status = 'degraded',
+                                last_error_code = 'PRIVACY_ERASURE',
+                                updated_at = now()
+                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                              AND status <> 'degraded'
+                            """,
+                            (tenant_id, o_id, t_id),
+                        )
+                        vec_del += max(0, cur_cur.rowcount)
+            if (
+                not can_direct_delete_vectors
+                and revoked_memories
+                and _can_query_table(conn, "agent.memory_index_jobs", "INSERT")
+                and _can_query_table(conn, "agent.memory_scope_epochs", "SELECT")
+            ):
+                for o_id, t_id, mem_id, new_rev in revoked_memories:
+                    conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
+                    conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
+                    ep_row = conn.execute(
+                        """
+                        SELECT source_epoch
+                        FROM agent.memory_scope_epochs
+                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
+                        """,
+                        (tenant_id, o_id, t_id),
+                    ).fetchone()
+                    if ep_row is not None:
+                        cur_ins = conn.execute(
+                            """
+                            INSERT INTO agent.memory_index_jobs (
+                                tenant_id, id, owner_user_id, task_id, memory_id,
+                                job_kind, target_revision, target_source_epoch,
+                                restore_incarnation, embedding_model_version,
+                                status, dedupe_key
+                            )
+                            VALUES (%s, %s, %s, %s, %s, 'delete', %s, %s, 1, 'privacy-erasure', 'pending', %s)
+                            ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
+                            """,
+                            (
+                                tenant_id,
+                                uuid7(),
+                                o_id,
+                                t_id,
+                                mem_id,
+                                max(1, new_rev),
+                                max(1, int(ep_row["source_epoch"])),
+                                f"privacy_erasure:{job_id}:{mem_id}:{new_rev}",
+                            ),
+                        )
+                        vec_del += max(0, cur_ins.rowcount)
+            conn.execute("SELECT set_config('aiagent.owner_user_id', '', true)")
+            _upsert_db_step("pg_memory_semantic_vectors", vec_del, vec_rem)
+
+        return deleted_by_store, remaining_by_store, storage_keys
+
+    def _block_erasure_job_for_legal_hold(
+        self,
+        conn: psycopg.Connection[Row],
+        *,
+        tenant_id: str,
+        job_id: str,
+        subject_type: SubjectType,
+        subject_id: str,
+        actor_id: str,
+        active_holds: list[dict[str, Any]],
+    ) -> dict[str, Any]:
+        blocked_receipt: dict[str, Any] = {
+            "jobId": job_id,
+            "kind": "erasure",
+            "tenantId": tenant_id,
+            "subjectType": subject_type,
+            "subjectId": subject_id,
+            "blockedByLegalHold": True,
+            "activeLegalHolds": active_holds,
+        }
+        updated = conn.execute(
+            f"""
+            UPDATE agent.privacy_jobs
+            SET status = 'blocked_legal_hold',
+                confirm_token_sha256 = NULL,
+                error_code = 'LEGAL_HOLD_ACTIVE',
+                receipt_json = %s::jsonb,
+                lease_owner = NULL,
+                lease_expires_at = NULL,
+                completed_at = now()
+            WHERE tenant_id = %s AND id = %s
+            RETURNING {_JOB_SELECT_COLS}
+            """,
+            (json.dumps(blocked_receipt), tenant_id, job_id),
+        ).fetchone()
+        assert updated is not None
+        conn.execute(
+            """
+            UPDATE agent.privacy_erasure_steps
+            SET lease_owner = NULL,
+                lease_expires_at = NULL,
+                updated_at = now()
+            WHERE tenant_id = %s AND job_id = %s AND lease_owner IS NOT NULL
+            """,
+            (tenant_id, job_id),
+        )
+        self._record_privacy_audit(
+            conn,
+            tenant_id=tenant_id,
+            actor_id=actor_id,
+            action_code="PRIVACY_ERASURE_BLOCKED_LEGAL_HOLD",
+            target_type="privacy_job",
+            target_ref=job_id,
+            detail={
+                "subjectType": subject_type,
+                "subjectId": subject_id,
+                "holdCount": len(active_holds),
+            },
+        )
+        metrics.record_privacy_job("erasure", "blocked_legal_hold")
+        return {
+            "jobId": job_id,
+            "status": "blocked_legal_hold",
+            "subjectType": subject_type,
+            "subjectId": subject_id,
+            "blockedByLegalHold": True,
+            "activeLegalHolds": active_holds,
+            "deletedCounts": {},
+            "deletedBlobs": [],
+            "failedBlobs": [],
+            "receipt": blocked_receipt,
+            "job": _serialize_job(updated),
+        }
+
     def _finish_erasure_steps(
         self,
         tenant_id: str,
@@ -2826,24 +3620,36 @@ class PrivacyService:
         lease_owner: str = "erasure-worker",
         now: datetime | None = None,
         blob_unlink_fn: Callable[[Path], None] | None = None,
+        allow_missing_blob_root: bool = False,
+        tombstone_log_path: str | Path | None = None,
+        tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = None,
     ) -> dict[str, Any]:
-        """Execute remaining blob steps with lease/retry tracking, verify 0 remaining, write tombstones, and finalize."""
+        """Execute remaining steps with atomic lease/retry tracking, live verification, external tombstone log, and finalization."""
         effective_now = _ensure_utc(now)
         unlink_op: Callable[[Path], None] = blob_unlink_fn or (lambda p: p.unlink(missing_ok=True))
+        can_skip_missing_blob_root = bool(allow_missing_blob_root and not _is_production_profile())
 
-        # 1. Load job & claim any pending/retryable/expired-lease blob step
+        # 1. Load job, check mid-erasure legal holds, re-run any retryable DB steps, and atomically claim blob step
         pending_rel_blobs: list[str] = []
+        saved_storage_keys: list[str] = []
         blob_step_attempt = 0
         blob_step_max = 5
         blob_step_needs_run = False
+        blob_step_id: str | None = None
+        stype: SubjectType = "user"
+        sid = ""
 
         with self._db.tx(tenant=tenant_id) as conn:
+            self._acquire_tenant_hold_lock(conn, tenant_id)
             job_row = conn.execute(
                 f"SELECT {_JOB_SELECT_COLS} FROM agent.privacy_jobs WHERE tenant_id = %s AND id = %s FOR UPDATE",
                 (tenant_id, job_id),
             ).fetchone()
             if job_row is None:
                 raise PrivacyNotFoundError("PRIVACY_JOB_NOT_FOUND", f"Erasure job {job_id} not found")
+            stype = _validate_subject_type(str(job_row["subject_type"]))
+            sid = str(job_row["subject_id"])
+
             if str(job_row["status"]) == "completed":
                 receipt = dict(job_row.get("receipt_json") or {})
                 steps = conn.execute(
@@ -2860,8 +3666,8 @@ class PrivacyService:
                 return {
                     "jobId": job_id,
                     "status": "completed",
-                    "subjectType": str(job_row["subject_type"]),
-                    "subjectId": str(job_row["subject_id"]),
+                    "subjectType": stype,
+                    "subjectId": sid,
                     "blockedByLegalHold": False,
                     "activeLegalHolds": [],
                     "deletedCounts": dict(receipt.get("deletedCounts") or {}),
@@ -2873,52 +3679,171 @@ class PrivacyService:
                     "job": _serialize_job(job_row),
                 }
 
-            stype = _validate_subject_type(str(job_row["subject_type"]))
-            sid = str(job_row["subject_id"])
-            blob_step = conn.execute(
+            # R17-04 Item 3: Detect legal hold placed mid-erasure before deleting any further stores!
+            active_holds = self._find_active_legal_holds(conn, tenant_id, stype, sid, now=effective_now, for_share=True)
+            if active_holds:
+                return self._block_erasure_job_for_legal_hold(
+                    conn,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    subject_type=stype,
+                    subject_id=sid,
+                    actor_id=actor_id,
+                    active_holds=active_holds,
+                )
+
+            # R17-04 Item 4: Re-execute any retryable/pending DB erasure steps before finalization
+            all_db_steps = conn.execute(
                 """
-                SELECT id, status, attempt_count, max_attempts, lease_expires_at, metadata_json, deleted_count
+                SELECT id, store_id, status, attempt_count, deleted_count, verified_count
                 FROM agent.privacy_erasure_steps
-                WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                WHERE tenant_id = %s AND job_id = %s AND store_kind = 'postgres'
                 FOR UPDATE
                 """,
                 (tenant_id, job_id),
+            ).fetchall()
+            prior_db_map = {str(r["store_id"]): r for r in all_db_steps}
+            retry_db_stores = {
+                str(r["store_id"])
+                for r in all_db_steps
+                if str(r["store_id"]) in DB_ERASABLE_STORE_IDS
+                and (str(r["status"]) != "completed" or int(r["verified_count"]) > 0)
+            }
+            if retry_db_stores:
+                _, _, extra_keys = self._execute_db_erasure_stores(
+                    conn,
+                    tenant_id,
+                    stype,
+                    sid,
+                    job_id,
+                    only_stores=retry_db_stores,
+                    record_steps=True,
+                    prior_steps=prior_db_map,
+                )
+                saved_storage_keys.extend(extra_keys)
+
+            # R17-04 Item 2: Atomic lease acquisition with FOR UPDATE SKIP LOCKED + lease expiry check
+            blob_check = conn.execute(
+                """
+                SELECT id, status, lease_owner, lease_expires_at
+                FROM agent.privacy_erasure_steps
+                WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                """,
+                (tenant_id, job_id),
             ).fetchone()
-            if blob_step is not None and str(blob_step["status"]) != "completed":
-                blob_step_needs_run = True
-                blob_step_attempt = int(blob_step["attempt_count"]) + 1
-                blob_step_max = int(blob_step["max_attempts"])
-                meta = dict(blob_step.get("metadata_json") or {})
-                pending_rel_blobs = [str(p) for p in (meta.get("pendingBlobs") or [])]
+            if blob_check is not None and str(blob_check["status"]) != "completed":
+                claimable = conn.execute(
+                    """
+                    SELECT id, status, attempt_count, max_attempts, lease_expires_at, metadata_json, deleted_count
+                    FROM agent.privacy_erasure_steps
+                    WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                      AND status <> 'completed'
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (tenant_id, job_id, effective_now),
+                ).fetchone()
+                if claimable is None:
+                    # Another worker holds an active lease or lock on this step -> do NOT execute!
+                    steps_cur = conn.execute(
+                        """
+                        SELECT id, tenant_id, job_id, store_id, store_kind, status,
+                               attempt_count, max_attempts, lease_owner, lease_expires_at,
+                               deleted_count, verified_count, last_error, updated_at
+                        FROM agent.privacy_erasure_steps
+                        WHERE tenant_id = %s AND job_id = %s
+                        ORDER BY created_at ASC, store_id ASC
+                        """,
+                        (tenant_id, job_id),
+                    ).fetchall()
+                    return {
+                        "jobId": job_id,
+                        "status": str(job_row["status"]),
+                        "subjectType": stype,
+                        "subjectId": sid,
+                        "blockedByLegalHold": False,
+                        "activeLegalHolds": [],
+                        "leaseAcquired": False,
+                        "leaseContended": True,
+                        "deletedCounts": {},
+                        "deletedBlobs": [],
+                        "failedBlobs": [],
+                        "steps": [_serialize_step(s) for s in steps_cur],
+                        "job": _serialize_job(job_row),
+                    }
+
                 lease_until = effective_now + timedelta(seconds=DEFAULT_LEASE_SECONDS)
-                conn.execute(
+                claimed = conn.execute(
                     """
                     UPDATE agent.privacy_erasure_steps
                     SET status = 'running',
-                        attempt_count = %s,
+                        attempt_count = attempt_count + 1,
                         lease_owner = %s,
                         lease_expires_at = %s,
                         updated_at = now()
                     WHERE tenant_id = %s AND id = %s
+                      AND status <> 'completed'
+                      AND (lease_expires_at IS NULL OR lease_expires_at <= %s)
+                    RETURNING id, attempt_count, max_attempts, metadata_json
                     """,
-                    (blob_step_attempt, lease_owner, lease_until, tenant_id, blob_step["id"]),
-                )
+                    (lease_owner, lease_until, tenant_id, claimable["id"], effective_now),
+                ).fetchone()
+                if claimed is None:
+                    return {
+                        "jobId": job_id,
+                        "status": str(job_row["status"]),
+                        "subjectType": stype,
+                        "subjectId": sid,
+                        "blockedByLegalHold": False,
+                        "activeLegalHolds": [],
+                        "leaseAcquired": False,
+                        "leaseContended": True,
+                        "deletedCounts": {},
+                        "deletedBlobs": [],
+                        "failedBlobs": [],
+                        "job": _serialize_job(job_row),
+                    }
+                blob_step_needs_run = True
+                blob_step_id = str(claimed["id"])
+                blob_step_attempt = int(claimed["attempt_count"])
+                blob_step_max = int(claimed["max_attempts"])
+                meta = dict(claimed.get("metadata_json") or {})
+                pending_rel_blobs = [str(p) for p in (meta.get("pendingBlobs") or [])]
+                saved_storage_keys.extend(str(k) for k in (meta.get("storageKeys") or []) if k)
+                if not saved_storage_keys:
+                    saved_storage_keys.extend(self._collect_subject_storage_keys(conn, tenant_id, stype, sid))
 
         # 2. Execute blob unlinks outside DB transaction (post-commit) and verify 0 remaining
         deleted_blobs: list[str] = []
         failed_blobs: list[str] = []
         remaining_blobs: list[str] = []
         last_error: str | None = None
+        storage_unconfigured = False
 
         if blob_step_needs_run:
-            if blob_root is not None and pending_rel_blobs:
+            if blob_root is None:
+                if not can_skip_missing_blob_root:
+                    storage_unconfigured = True
+                    failed_blobs.extend(pending_rel_blobs)
+                    remaining_blobs.extend(pending_rel_blobs)
+                    last_error = "PRIVACY_STORAGE_UNCONFIGURED"
+            else:
                 resolved_root = blob_root.resolve()
-                for rel in pending_rel_blobs:
+                # Also re-discover any subject blobs on disk (e.g. when blob_root was previously unset)
+                discovered_rel: list[str] = []
+                for bp in _discover_subject_blobs(blob_root, tenant_id, stype, sid, saved_storage_keys):
+                    try:
+                        discovered_rel.append(bp.relative_to(resolved_root).as_posix())
+                    except ValueError:
+                        continue
+                effective_pending = sorted(set(pending_rel_blobs) | set(discovered_rel))
+                for rel in effective_pending:
                     candidate = (resolved_root / rel).resolve()
                     try:
                         candidate.relative_to(resolved_root)
                     except ValueError:
                         failed_blobs.append(rel)
+                        remaining_blobs.append(rel)
                         last_error = f"BLOB_PATH_OUTSIDE_ROOT:{rel}"
                         continue
                     try:
@@ -2934,13 +3859,11 @@ class PrivacyService:
                         failed_blobs.append(rel)
                         remaining_blobs.append(rel)
                         last_error = f"{type(exc).__name__}: {exc}"
-            elif pending_rel_blobs and blob_root is None:
-                failed_blobs.extend(pending_rel_blobs)
-                remaining_blobs.extend(pending_rel_blobs)
-                last_error = "BLOB_ROOT_NOT_CONFIGURED"
 
-        # 3. Persist blob step outcome and finalize ONLY when ALL steps are completed & verified_count == 0
+        # 3. Persist blob step outcome, run live post-step verification, write external tombstone log, and finalize
+        external_tombstone_entry: dict[str, Any] | None = None
         with self._db.tx(tenant=tenant_id) as conn:
+            self._acquire_tenant_hold_lock(conn, tenant_id)
             job_row = conn.execute(
                 f"SELECT {_JOB_SELECT_COLS} FROM agent.privacy_jobs WHERE tenant_id = %s AND id = %s FOR UPDATE",
                 (tenant_id, job_id),
@@ -2949,71 +3872,159 @@ class PrivacyService:
             stype = _validate_subject_type(str(job_row["subject_type"]))
             sid = str(job_row["subject_id"])
 
-            if blob_step_needs_run:
+            # Re-check legal hold before finalizing (fail-closed if placed during blob unlink)
+            active_holds_post = self._find_active_legal_holds(
+                conn, tenant_id, stype, sid, now=effective_now, for_share=True
+            )
+            if active_holds_post:
+                return self._block_erasure_job_for_legal_hold(
+                    conn,
+                    tenant_id=tenant_id,
+                    job_id=job_id,
+                    subject_type=stype,
+                    subject_id=sid,
+                    actor_id=actor_id,
+                    active_holds=active_holds_post,
+                )
+
+            if blob_step_needs_run and blob_step_id is not None:
                 prev_row = conn.execute(
                     """
-                    SELECT deleted_count, metadata_json
+                    SELECT deleted_count, metadata_json, lease_owner
                     FROM agent.privacy_erasure_steps
-                    WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                    WHERE tenant_id = %s AND id = %s
                     FOR UPDATE
                     """,
-                    (tenant_id, job_id),
+                    (tenant_id, blob_step_id),
                 ).fetchone()
-                prev_meta = dict(prev_row.get("metadata_json") or {}) if prev_row else {}
-                prev_deleted = list(prev_meta.get("deletedBlobs") or [])
-                all_deleted_blobs = sorted(set(prev_deleted) | set(deleted_blobs))
+                if prev_row is not None and prev_row.get("lease_owner") == lease_owner:
+                    prev_meta = dict(prev_row.get("metadata_json") or {})
+                    prev_deleted = list(prev_meta.get("deletedBlobs") or [])
+                    all_deleted_blobs = sorted(set(prev_deleted) | set(deleted_blobs))
 
-                if failed_blobs or remaining_blobs:
-                    next_step_status = "retryable" if blob_step_attempt < blob_step_max else "failed"
-                    next_meta = {
-                        "pendingBlobs": remaining_blobs,
-                        "deletedBlobs": all_deleted_blobs,
-                        "failedBlobs": failed_blobs,
-                    }
+                    if storage_unconfigured or failed_blobs or remaining_blobs:
+                        next_step_status = "retryable" if blob_step_attempt < blob_step_max else "failed"
+                        verified_rem = (
+                            max(1, len(remaining_blobs), len(saved_storage_keys))
+                            if storage_unconfigured
+                            else len(remaining_blobs)
+                        )
+                        next_meta = {
+                            "pendingBlobs": remaining_blobs,
+                            "storageKeys": sorted(set(saved_storage_keys)),
+                            "deletedBlobs": all_deleted_blobs,
+                            "failedBlobs": failed_blobs,
+                            "storageUnconfigured": storage_unconfigured,
+                        }
+                        conn.execute(
+                            """
+                            UPDATE agent.privacy_erasure_steps
+                            SET status = %s,
+                                deleted_count = %s,
+                                verified_count = %s,
+                                last_error = %s,
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                metadata_json = %s::jsonb,
+                                updated_at = now()
+                            WHERE tenant_id = %s AND id = %s AND lease_owner = %s
+                            """,
+                            (
+                                next_step_status,
+                                len(all_deleted_blobs),
+                                verified_rem,
+                                last_error,
+                                json.dumps(next_meta),
+                                tenant_id,
+                                blob_step_id,
+                                lease_owner,
+                            ),
+                        )
+                    else:
+                        next_meta = {
+                            "pendingBlobs": [],
+                            "storageKeys": sorted(set(saved_storage_keys)),
+                            "deletedBlobs": all_deleted_blobs,
+                            "failedBlobs": [],
+                            "skippedMissingBlobRoot": bool(blob_root is None and can_skip_missing_blob_root),
+                        }
+                        conn.execute(
+                            """
+                            UPDATE agent.privacy_erasure_steps
+                            SET status = 'completed',
+                                deleted_count = %s,
+                                verified_count = 0,
+                                last_error = NULL,
+                                lease_owner = NULL,
+                                lease_expires_at = NULL,
+                                metadata_json = %s::jsonb,
+                                updated_at = now()
+                            WHERE tenant_id = %s AND id = %s AND lease_owner = %s
+                            """,
+                            (len(all_deleted_blobs), json.dumps(next_meta), tenant_id, blob_step_id, lease_owner),
+                        )
+
+            # R17-04 Item 4: Live post-step verification of all DB stores BEFORE finalizing!
+            live_db_residual = self._verify_db_erasure_stores(conn, tenant_id, stype, sid)
+            residual_detected = False
+            for store_id_name, rem_cnt in live_db_residual.items():
+                if rem_cnt > 0:
+                    residual_detected = True
                     conn.execute(
                         """
                         UPDATE agent.privacy_erasure_steps
-                        SET status = %s,
-                            deleted_count = %s,
+                        SET status = 'retryable',
                             verified_count = %s,
-                            last_error = %s,
+                            last_error = 'RESIDUAL_DATA_DETECTED',
                             lease_owner = NULL,
                             lease_expires_at = NULL,
-                            metadata_json = %s::jsonb,
                             updated_at = now()
-                        WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                        WHERE tenant_id = %s AND job_id = %s AND store_id = %s
                         """,
-                        (
-                            next_step_status,
-                            len(all_deleted_blobs),
-                            len(remaining_blobs),
-                            last_error,
-                            json.dumps(next_meta),
-                            tenant_id,
-                            job_id,
-                        ),
+                        (rem_cnt, tenant_id, job_id, store_id_name),
                     )
-                else:
-                    next_meta = {
-                        "pendingBlobs": [],
-                        "deletedBlobs": all_deleted_blobs,
-                        "failedBlobs": [],
-                    }
-                    conn.execute(
-                        """
-                        UPDATE agent.privacy_erasure_steps
-                        SET status = 'completed',
-                            deleted_count = %s,
-                            verified_count = 0,
-                            last_error = NULL,
-                            lease_owner = NULL,
-                            lease_expires_at = NULL,
-                            metadata_json = %s::jsonb,
-                            updated_at = now()
-                        WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
-                        """,
-                        (len(all_deleted_blobs), json.dumps(next_meta), tenant_id, job_id),
+
+            # Also check for any newly created blobs if blob_root is configured and blob step was already completed
+            if blob_root is not None:
+                all_skeys = self._collect_subject_storage_keys(conn, tenant_id, stype, sid)
+                rem_blob_paths = _discover_subject_blobs(blob_root, tenant_id, stype, sid, all_skeys)
+                if rem_blob_paths:
+                    resolved_root = blob_root.resolve()
+                    rem_blob_rel = sorted(
+                        {
+                            bp.relative_to(resolved_root).as_posix()
+                            for bp in rem_blob_paths
+                            if bp.resolve().is_relative_to(resolved_root)
+                        }
                     )
+                    if rem_blob_rel:
+                        residual_detected = True
+                        cur_bstep = conn.execute(
+                            """
+                            SELECT status, metadata_json
+                            FROM agent.privacy_erasure_steps
+                            WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                            FOR UPDATE
+                            """,
+                            (tenant_id, job_id),
+                        ).fetchone()
+                        if cur_bstep is not None and str(cur_bstep["status"]) == "completed":
+                            bmeta = dict(cur_bstep.get("metadata_json") or {})
+                            bmeta["pendingBlobs"] = rem_blob_rel
+                            conn.execute(
+                                """
+                                UPDATE agent.privacy_erasure_steps
+                                SET status = 'retryable',
+                                    verified_count = %s,
+                                    last_error = 'RESIDUAL_DATA_DETECTED',
+                                    lease_owner = NULL,
+                                    lease_expires_at = NULL,
+                                    metadata_json = %s::jsonb,
+                                    updated_at = now()
+                                WHERE tenant_id = %s AND job_id = %s AND store_id = 'blob_store_artifacts'
+                                """,
+                                (len(rem_blob_rel), json.dumps(bmeta), tenant_id, job_id),
+                            )
 
             step_rows = conn.execute(
                 """
@@ -3027,10 +4038,14 @@ class PrivacyService:
                 (tenant_id, job_id),
             ).fetchall()
 
+            # R17-04 Item 7: Count ONLY genuine erasable target stores (never retained-with-justification/unsupported)
+            erasable_steps = [sr for sr in step_rows if str(sr["store_id"]) in ERASABLE_STORE_IDS]
+            excluded_steps = [sr for sr in step_rows if str(sr["store_id"]) not in ERASABLE_STORE_IDS]
+
             deleted_counts: dict[str, int] = {}
             all_deleted_blobs_final: list[str] = []
             all_failed_blobs_final: list[str] = []
-            for sr in step_rows:
+            for sr in erasable_steps:
                 sid_name = str(sr["store_id"])
                 if sr["store_kind"] == "postgres":
                     short_key = sid_name.removeprefix("pg_")
@@ -3040,13 +4055,24 @@ class PrivacyService:
                     all_deleted_blobs_final = list(smeta.get("deletedBlobs") or [])
                     all_failed_blobs_final = list(smeta.get("failedBlobs") or [])
 
-            all_completed = bool(step_rows) and all(
-                str(sr["status"]) == "completed" and int(sr["verified_count"]) == 0 for sr in step_rows
+            all_completed = bool(erasable_steps) and all(
+                str(sr["status"]) == "completed" and int(sr["verified_count"]) == 0 for sr in erasable_steps
             )
-            any_failed_permanent = any(str(sr["status"]) == "failed" for sr in step_rows)
+            any_failed_permanent = any(str(sr["status"]) == "failed" for sr in erasable_steps)
+            any_storage_unconfigured = any(
+                str(sr.get("last_error") or "") == "PRIVACY_STORAGE_UNCONFIGURED" for sr in erasable_steps
+            )
 
             if not all_completed:
                 job_status = "failed" if any_failed_permanent else "partial"
+                if any_storage_unconfigured:
+                    job_err_code = "PRIVACY_STORAGE_UNCONFIGURED"
+                elif residual_detected:
+                    job_err_code = "RESIDUAL_DATA_DETECTED"
+                elif all_failed_blobs_final:
+                    job_err_code = "BLOB_ERASURE_FAILED"
+                else:
+                    job_err_code = "ERASURE_INCOMPLETE"
                 partial_receipt: dict[str, Any] = {
                     "jobId": job_id,
                     "kind": "erasure",
@@ -3059,8 +4085,18 @@ class PrivacyService:
                     "totalDeletedRows": sum(deleted_counts.values()),
                     "deletedBlobs": all_deleted_blobs_final,
                     "failedBlobs": all_failed_blobs_final,
-                    "completedSteps": [str(sr["store_id"]) for sr in step_rows if str(sr["status"]) == "completed"],
-                    "pendingSteps": [str(sr["store_id"]) for sr in step_rows if str(sr["status"]) != "completed"],
+                    "completedSteps": [
+                        str(sr["store_id"])
+                        for sr in erasable_steps
+                        if str(sr["status"]) == "completed" and int(sr["verified_count"]) == 0
+                    ],
+                    "pendingSteps": [
+                        str(sr["store_id"])
+                        for sr in erasable_steps
+                        if str(sr["status"]) != "completed" or int(sr["verified_count"]) > 0
+                    ],
+                    "retainedWithJustificationStores": list(RETAINED_WITH_JUSTIFICATION_STORE_IDS),
+                    "excludedStores": [str(sr["store_id"]) for sr in excluded_steps],
                 }
                 updated = conn.execute(
                     f"""
@@ -3075,7 +4111,7 @@ class PrivacyService:
                     """,
                     (
                         job_status,
-                        "BLOB_ERASURE_FAILED" if all_failed_blobs_final else "ERASURE_INCOMPLETE",
+                        job_err_code,
                         json.dumps(partial_receipt),
                         tenant_id,
                         job_id,
@@ -3086,10 +4122,13 @@ class PrivacyService:
                 return {
                     "jobId": job_id,
                     "status": job_status,
+                    "errorCode": job_err_code,
                     "subjectType": stype,
                     "subjectId": sid,
                     "blockedByLegalHold": False,
                     "activeLegalHolds": [],
+                    "leaseAcquired": True,
+                    "leaseContended": False,
                     "deletedCounts": deleted_counts,
                     "deletedBlobs": all_deleted_blobs_final,
                     "failedBlobs": all_failed_blobs_final,
@@ -3099,7 +4138,8 @@ class PrivacyService:
                     "job": _serialize_job(updated),
                 }
 
-            # All target stores deleted and verified == 0 -> write immutable receipt + durable tombstones!
+            # All target stores deleted and verified == 0 -> write immutable receipt + external & DB tombstones!
+            verified_store_ids = [str(sr["store_id"]) for sr in erasable_steps]
             receipt_core: dict[str, Any] = {
                 "jobId": job_id,
                 "kind": "erasure",
@@ -3111,14 +4151,32 @@ class PrivacyService:
                 "totalDeletedRows": sum(deleted_counts.values()),
                 "deletedBlobs": all_deleted_blobs_final,
                 "failedBlobs": [],
-                "verifiedStores": [str(sr["store_id"]) for sr in step_rows],
+                "verifiedStores": verified_store_ids,
+                "completedSteps": verified_store_ids,
+                "retainedWithJustificationStores": list(RETAINED_WITH_JUSTIFICATION_STORE_IDS),
+                "excludedStores": [str(sr["store_id"]) for sr in excluded_steps],
                 "completedAt": effective_now.isoformat(),
             }
             receipt_sha256 = sha256_bytes(_canonical_json(receipt_core).encode("utf-8"))
             receipt = {**receipt_core, "receiptSha256": receipt_sha256}
 
+            # R17-03: Append HMAC-SHA256 authenticated entry to independent external tombstone ledger BEFORE DB commit
+            eff_log_path = _resolve_tombstone_log_path(tombstone_log_path)
+            if eff_log_path is not None:
+                ext_log = ErasureTombstoneLog(eff_log_path, hmac_key=tombstone_hmac_key)
+                external_tombstone_entry = ext_log.append(
+                    tenant_id=tenant_id,
+                    subject_type=stype,
+                    subject_id=sid,
+                    job_id=job_id,
+                    receipt_sha256=receipt_sha256,
+                    erased_at=effective_now.isoformat(),
+                    stores=verified_store_ids,
+                )
+                receipt["externalTombstoneId"] = external_tombstone_entry["tombstoneId"]
+
             tombstone_count = 0
-            for sr in step_rows:
+            for sr in erasable_steps:
                 cur_ts = conn.execute(
                     """
                     INSERT INTO agent.privacy_erasure_tombstones (
@@ -3159,18 +4217,21 @@ class PrivacyService:
                     "totalDeletedRows": sum(deleted_counts.values()),
                     "deletedBlobCount": len(all_deleted_blobs_final),
                     "tombstoneCount": tombstone_count,
+                    "externalTombstoneRecorded": external_tombstone_entry is not None,
                 },
             )
             job_dict = _serialize_job(updated)
 
         metrics.record_privacy_job("erasure", "completed")
-        return {
+        result: dict[str, Any] = {
             "jobId": job_id,
             "status": "completed",
             "subjectType": stype,
             "subjectId": sid,
             "blockedByLegalHold": False,
             "activeLegalHolds": [],
+            "leaseAcquired": True,
+            "leaseContended": False,
             "deletedCounts": deleted_counts,
             "deletedBlobs": all_deleted_blobs_final,
             "failedBlobs": [],
@@ -3180,6 +4241,9 @@ class PrivacyService:
             "steps": [_serialize_step(sr) for sr in step_rows],
             "job": job_dict,
         }
+        if external_tombstone_entry is not None:
+            result["externalTombstone"] = external_tombstone_entry
+        return result
 
     def confirm_erasure(
         self,
@@ -3194,6 +4258,9 @@ class PrivacyService:
         now: datetime | None = None,
         blob_unlink_fn: Callable[[Path], None] | None = None,
         fail_after_db_commit: bool = False,
+        allow_missing_blob_root: bool = False,
+        tombstone_log_path: str | Path | None = None,
+        tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = None,
     ) -> dict[str, Any]:
         """Confirm and execute a previewed erasure job with live RBAC, bound token check, legal-hold lock, and durable steps."""
         tid = _validate_uuid(tenant_id, "tenant_id")
@@ -3201,6 +4268,7 @@ class PrivacyService:
         aid = _validate_uuid(actor_id, "actor_id")
         wid = _validate_optional_uuid(workspace_id, "workspace_id")
         effective_now = _ensure_utc(now)
+        can_skip_missing_blob_root = bool(allow_missing_blob_root and not _is_production_profile())
 
         if not isinstance(confirm_token, str) or not confirm_token.strip():
             raise PrivacyValidationError(
@@ -3291,42 +4359,15 @@ class PrivacyService:
             # Fail-closed legal hold re-check under tenant advisory lock + FOR SHARE
             active_holds = self._find_active_legal_holds(conn, tid, stype, sid, now=effective_now, for_share=True)
             if active_holds:
-                blocked_receipt: dict[str, Any] = {
-                    "jobId": jid,
-                    "kind": "erasure",
-                    "tenantId": tid,
-                    "subjectType": stype,
-                    "subjectId": sid,
-                    "blockedByLegalHold": True,
-                    "activeLegalHolds": active_holds,
-                }
-                updated = conn.execute(
-                    f"""
-                    UPDATE agent.privacy_jobs
-                    SET status = 'blocked_legal_hold',
-                        confirm_token_sha256 = NULL,
-                        error_code = 'LEGAL_HOLD_ACTIVE',
-                        receipt_json = %s::jsonb,
-                        completed_at = now()
-                    WHERE tenant_id = %s AND id = %s
-                    RETURNING {_JOB_SELECT_COLS}
-                    """,
-                    (json.dumps(blocked_receipt), tid, jid),
-                ).fetchone()
-                assert updated is not None
-                job_dict = _serialize_job(updated)
-                metrics.record_privacy_job("erasure", "blocked_legal_hold")
-                return {
-                    "jobId": jid,
-                    "status": "blocked_legal_hold",
-                    "blockedByLegalHold": True,
-                    "activeLegalHolds": active_holds,
-                    "deletedCounts": {},
-                    "deletedBlobs": [],
-                    "failedBlobs": [],
-                    "receipt": blocked_receipt,
-                    "job": job_dict,
-                }
+                return self._block_erasure_job_for_legal_hold(
+                    conn,
+                    tenant_id=tid,
+                    job_id=jid,
+                    subject_type=stype,
+                    subject_id=sid,
+                    actor_id=aid,
+                    active_holds=active_holds,
+                )
 
             # Transition previewed -> running and consume single-use token IMMEDIATELY
             lease_until = effective_now + timedelta(seconds=DEFAULT_LEASE_SECONDS)
@@ -3343,322 +4384,17 @@ class PrivacyService:
                 (lease_owner, lease_until, tid, jid),
             )
 
-            # Initialize durable erasure step plan
-            storage_keys: list[str] = []
-            owner_ids = self._resolve_owner_user_ids(conn, tid, stype, sid)
-            ws_filter = " AND workspace_id = %s" if stype == "workspace" else ""
-            ws_args: tuple[Any, ...] = (sid,) if stype == "workspace" else ()
-
-            # Step 1: pg_ui_messages
-            msg_del = 0
-            msg_rem = 0
-            for oid in owner_ids:
-                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (oid,))
-                cur_m = conn.execute(
-                    f"DELETE FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
-                    (tid, oid, *ws_args),
-                )
-                msg_del += max(0, cur_m.rowcount)
-                vr = conn.execute(
-                    f"SELECT count(*) AS cnt FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
-                    (tid, oid, *ws_args),
-                ).fetchone()
-                msg_rem += int(vr["cnt"]) if vr else 0
-            self._upsert_erasure_step(
+            # Steps 1-7: Execute all erasable DB target stores
+            _, _, storage_keys = self._execute_db_erasure_stores(
                 conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_ui_messages",
-                store_kind="postgres",
-                status="completed" if msg_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=msg_del,
-                verified_count=msg_rem,
+                tid,
+                stype,
+                sid,
+                jid,
+                record_steps=True,
             )
 
-            # Step 2: pg_ui_notes
-            note_del = 0
-            note_rem = 0
-            for oid in owner_ids:
-                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (oid,))
-                cur_n = conn.execute(
-                    f"DELETE FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
-                    (tid, oid, *ws_args),
-                )
-                note_del += max(0, cur_n.rowcount)
-                vr = conn.execute(
-                    f"SELECT count(*) AS cnt FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s{ws_filter}",
-                    (tid, oid, *ws_args),
-                ).fetchone()
-                note_rem += int(vr["cnt"]) if vr else 0
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_ui_notes",
-                store_kind="postgres",
-                status="completed" if note_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=note_del,
-                verified_count=note_rem,
-            )
-
-            # Step 3: pg_web_extraction_artifacts
-            art_pred, art_extra = self._subject_predicate(stype, sid)
-            cur_w = conn.execute(
-                f"DELETE FROM agent.web_extraction_artifacts WHERE tenant_id = %s{art_pred}",
-                (tid, *art_extra),
-            )
-            w_del = max(0, cur_w.rowcount)
-            vr_w = conn.execute(
-                f"SELECT count(*) AS cnt FROM agent.web_extraction_artifacts WHERE tenant_id = %s{art_pred}",
-                (tid, *art_extra),
-            ).fetchone()
-            w_rem = int(vr_w["cnt"]) if vr_w else 0
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_web_extraction_artifacts",
-                store_kind="postgres",
-                status="completed" if w_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=w_del,
-                verified_count=w_rem,
-            )
-
-            # Step 4: pg_generated_artifacts
-            gen_revoked = conn.execute(
-                f"""
-                UPDATE agent.generated_artifacts
-                SET status = 'revoked', revoked_at = now()
-                WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}
-                RETURNING storage_key
-                """,
-                (tid, *art_extra),
-            ).fetchall()
-            storage_keys.extend(str(r["storage_key"]) for r in gen_revoked if r.get("storage_key"))
-            vr_g = conn.execute(
-                f"SELECT count(*) AS cnt FROM agent.generated_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
-                (tid, *art_extra),
-            ).fetchone()
-            g_rem = int(vr_g["cnt"]) if vr_g else 0
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_generated_artifacts",
-                store_kind="postgres",
-                status="completed" if g_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=len(gen_revoked),
-                verified_count=g_rem,
-            )
-
-            # Step 5: pg_mmi_artifacts
-            mmi_revoked = conn.execute(
-                f"""
-                UPDATE agent.mmi_artifacts
-                SET quarantine_state = 'revoked', revoked_at = now()
-                WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}
-                RETURNING storage_key
-                """,
-                (tid, *art_extra),
-            ).fetchall()
-            storage_keys.extend(str(r["storage_key"]) for r in mmi_revoked if r.get("storage_key"))
-            vr_mmi = conn.execute(
-                f"SELECT count(*) AS cnt FROM agent.mmi_artifacts WHERE tenant_id = %s AND revoked_at IS NULL{art_pred}",
-                (tid, *art_extra),
-            ).fetchone()
-            mmi_rem = int(vr_mmi["cnt"]) if vr_mmi else 0
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_mmi_artifacts",
-                store_kind="postgres",
-                status="completed" if mmi_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=len(mmi_revoked),
-                verified_count=mmi_rem,
-            )
-
-            # Step 6: pg_memory_records
-            mem_del = 0
-            mem_rem = 0
-            revoked_memories: list[tuple[str, str, str, int]] = []
-            task_rows = self._list_subject_tasks(conn, tid, stype, sid)
-            for trow in task_rows:
-                t_id = str(trow["id"])
-                o_id = str(trow["owner_user_id"])
-                conn.execute("SELECT set_config('aiagent.memory_tenant', %s, true)", (tid,))
-                conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
-                conn.execute("SELECT set_config('aiagent.memory_task', %s, true)", (t_id,))
-                rev_rows = conn.execute(
-                    """
-                    UPDATE agent.memory_records
-                    SET revoked_at = now(),
-                        revision = revision + 1,
-                        updated_at = now()
-                    WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
-                    RETURNING id, revision
-                    """,
-                    (tid, o_id, t_id),
-                ).fetchall()
-                mem_del += len(rev_rows)
-                for rr in rev_rows:
-                    revoked_memories.append((o_id, t_id, str(rr["id"]), int(rr["revision"])))
-                vr_mem = conn.execute(
-                    """
-                    SELECT count(*) AS cnt FROM agent.memory_records
-                    WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s AND revoked_at IS NULL
-                    """,
-                    (tid, o_id, t_id),
-                ).fetchone()
-                mem_rem += int(vr_mem["cnt"]) if vr_mem else 0
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_memory_records",
-                store_kind="postgres",
-                status="completed" if mem_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=mem_del,
-                verified_count=mem_rem,
-            )
-
-            # Step 7: pg_memory_semantic_vectors (direct DELETE when permitted; otherwise cancel pending jobs,
-            # enqueue delete index jobs for revoked records, and invalidate index cursors under RLS)
-            vec_del = 0
-            vec_rem = 0
-            can_direct_delete_vectors = _can_query_table(conn, "agent.memory_semantic_vectors", "DELETE")
-            for trow in task_rows:
-                t_id = str(trow["id"])
-                o_id = str(trow["owner_user_id"])
-                conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
-                conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
-                if can_direct_delete_vectors:
-                    cur_vec = conn.execute(
-                        """
-                        DELETE FROM agent.memory_semantic_vectors
-                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                        """,
-                        (tid, o_id, t_id),
-                    )
-                    vec_del += max(0, cur_vec.rowcount)
-                    if _can_query_table(conn, "agent.memory_index_cursors", "DELETE"):
-                        cur_ic = conn.execute(
-                            """
-                            DELETE FROM agent.memory_index_cursors
-                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                            """,
-                            (tid, o_id, t_id),
-                        )
-                        vec_del += max(0, cur_ic.rowcount)
-                    if _can_query_table(conn, "agent.memory_index_jobs", "DELETE"):
-                        cur_ij = conn.execute(
-                            """
-                            DELETE FROM agent.memory_index_jobs
-                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                            """,
-                            (tid, o_id, t_id),
-                        )
-                        vec_del += max(0, cur_ij.rowcount)
-                    vr_vec = conn.execute(
-                        """
-                        SELECT count(*) AS cnt FROM agent.memory_semantic_vectors
-                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                        """,
-                        (tid, o_id, t_id),
-                    ).fetchone()
-                    vec_rem += int(vr_vec["cnt"]) if vr_vec else 0
-                else:
-                    if _can_query_table(conn, "agent.memory_index_jobs", "UPDATE"):
-                        cur_cancel = conn.execute(
-                            """
-                            UPDATE agent.memory_index_jobs
-                            SET status = 'rejected_stale',
-                                last_error_code = 'PRIVACY_ERASURE',
-                                lease_owner = NULL,
-                                lease_expires_at = NULL,
-                                completed_at = now(),
-                                updated_at = now()
-                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                              AND job_kind IN ('upsert', 'reindex')
-                              AND status IN ('pending', 'processing')
-                            """,
-                            (tid, o_id, t_id),
-                        )
-                        vec_del += max(0, cur_cancel.rowcount)
-                    if _can_query_table(conn, "agent.memory_index_cursors", "UPDATE"):
-                        cur_cur = conn.execute(
-                            """
-                            UPDATE agent.memory_index_cursors
-                            SET rebuild_requested_at = now(),
-                                status = 'degraded',
-                                last_error_code = 'PRIVACY_ERASURE',
-                                updated_at = now()
-                            WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                              AND status <> 'degraded'
-                            """,
-                            (tid, o_id, t_id),
-                        )
-                        vec_del += max(0, cur_cur.rowcount)
-            if (
-                not can_direct_delete_vectors
-                and revoked_memories
-                and _can_query_table(conn, "agent.memory_index_jobs", "INSERT")
-                and _can_query_table(conn, "agent.memory_scope_epochs", "SELECT")
-            ):
-                for o_id, t_id, mem_id, new_rev in revoked_memories:
-                    conn.execute("SELECT set_config('aiagent.owner_user_id', %s, true)", (o_id,))
-                    conn.execute("SELECT set_config('aiagent.memory_owner', %s, true)", (o_id,))
-                    ep_row = conn.execute(
-                        """
-                        SELECT source_epoch
-                        FROM agent.memory_scope_epochs
-                        WHERE tenant_id = %s AND owner_user_id = %s AND task_id = %s
-                        """,
-                        (tid, o_id, t_id),
-                    ).fetchone()
-                    if ep_row is not None:
-                        cur_ins = conn.execute(
-                            """
-                            INSERT INTO agent.memory_index_jobs (
-                                tenant_id, id, owner_user_id, task_id, memory_id,
-                                job_kind, target_revision, target_source_epoch,
-                                restore_incarnation, embedding_model_version,
-                                status, dedupe_key
-                            )
-                            VALUES (%s, %s, %s, %s, %s, 'delete', %s, %s, 1, 'privacy-erasure', 'pending', %s)
-                            ON CONFLICT (tenant_id, dedupe_key) DO NOTHING
-                            """,
-                            (
-                                tid,
-                                uuid7(),
-                                o_id,
-                                t_id,
-                                mem_id,
-                                max(1, new_rev),
-                                max(1, int(ep_row["source_epoch"])),
-                                f"privacy_erasure:{jid}:{mem_id}:{new_rev}",
-                            ),
-                        )
-                        vec_del += max(0, cur_ins.rowcount)
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="pg_memory_semantic_vectors",
-                store_kind="postgres",
-                status="completed" if vec_rem == 0 else "retryable",
-                attempt_count=1,
-                deleted_count=vec_del,
-                verified_count=vec_rem,
-            )
-
-            # Step 8: blob_store_artifacts (recorded as 'pending' for post-commit execution)
+            # Step 8: blob_store_artifacts (fail-closed when blob_root is unset unless explicitly allowed in non-prod)
             pending_rel: list[str] = []
             if blob_root is not None:
                 resolved_root = blob_root.resolve()
@@ -3667,18 +4403,62 @@ class PrivacyService:
                         pending_rel.append(bp.relative_to(resolved_root).as_posix())
                     except ValueError:
                         continue
-            self._upsert_erasure_step(
-                conn,
-                tenant_id=tid,
-                job_id=jid,
-                store_id="blob_store_artifacts",
-                store_kind="blob_store",
-                status="pending" if pending_rel else "completed",
-                attempt_count=0 if pending_rel else 1,
-                deleted_count=0,
-                verified_count=len(pending_rel),
-                metadata={"pendingBlobs": pending_rel, "deletedBlobs": [], "failedBlobs": []},
-            )
+                self._upsert_erasure_step(
+                    conn,
+                    tenant_id=tid,
+                    job_id=jid,
+                    store_id="blob_store_artifacts",
+                    store_kind="blob_store",
+                    status="pending" if pending_rel else "completed",
+                    attempt_count=0 if pending_rel else 1,
+                    deleted_count=0,
+                    verified_count=len(pending_rel),
+                    metadata={
+                        "pendingBlobs": pending_rel,
+                        "storageKeys": sorted(set(storage_keys)),
+                        "deletedBlobs": [],
+                        "failedBlobs": [],
+                    },
+                )
+            elif can_skip_missing_blob_root:
+                self._upsert_erasure_step(
+                    conn,
+                    tenant_id=tid,
+                    job_id=jid,
+                    store_id="blob_store_artifacts",
+                    store_kind="blob_store",
+                    status="completed",
+                    attempt_count=1,
+                    deleted_count=0,
+                    verified_count=0,
+                    metadata={
+                        "pendingBlobs": [],
+                        "storageKeys": sorted(set(storage_keys)),
+                        "deletedBlobs": [],
+                        "failedBlobs": [],
+                        "skippedMissingBlobRoot": True,
+                    },
+                )
+            else:
+                self._upsert_erasure_step(
+                    conn,
+                    tenant_id=tid,
+                    job_id=jid,
+                    store_id="blob_store_artifacts",
+                    store_kind="blob_store",
+                    status="retryable",
+                    attempt_count=0,
+                    deleted_count=0,
+                    verified_count=max(1, len(storage_keys)),
+                    last_error="PRIVACY_STORAGE_UNCONFIGURED",
+                    metadata={
+                        "pendingBlobs": [],
+                        "storageKeys": sorted(set(storage_keys)),
+                        "deletedBlobs": [],
+                        "failedBlobs": [],
+                        "storageUnconfigured": True,
+                    },
+                )
 
             self._record_privacy_audit(
                 conn,
@@ -3692,6 +4472,7 @@ class PrivacyService:
                     "subjectId": sid,
                     "actorRole": auth["roleCode"],
                     "pendingBlobCount": len(pending_rel),
+                    "blobRootConfigured": blob_root is not None,
                 },
             )
             # Commit Transaction 1: DB rows erased, job status is STILL 'running' (NEVER 'completed')!
@@ -3704,7 +4485,7 @@ class PrivacyService:
                 )
             raise RuntimeError("SIMULATED_WORKER_KILL_AFTER_DB_COMMIT")
 
-        # Phase 2: Post-commit blob unlink + verification + tombstone + finalization
+        # Phase 2: Post-commit blob unlink + live verification + external & DB tombstones + finalization
         return self._finish_erasure_steps(
             tid,
             jid,
@@ -3713,6 +4494,9 @@ class PrivacyService:
             lease_owner=lease_owner,
             now=effective_now,
             blob_unlink_fn=blob_unlink_fn,
+            allow_missing_blob_root=allow_missing_blob_root,
+            tombstone_log_path=tombstone_log_path,
+            tombstone_hmac_key=tombstone_hmac_key,
         )
 
     def resume_erasure_job(
@@ -3727,6 +4511,9 @@ class PrivacyService:
         now: datetime | None = None,
         blob_unlink_fn: Callable[[Path], None] | None = None,
         system_worker: bool = False,
+        allow_missing_blob_root: bool = False,
+        tombstone_log_path: str | Path | None = None,
+        tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = None,
     ) -> dict[str, Any]:
         """Idempotently resume a partial, retryable, or lease-expired running erasure job."""
         tid = _validate_uuid(tenant_id, "tenant_id")
@@ -3744,14 +4531,16 @@ class PrivacyService:
             if row is None:
                 raise PrivacyNotFoundError("PRIVACY_JOB_NOT_FOUND", f"Erasure job {jid} not found")
             effective_actor = aid or str(row["created_by"])
+            stype = _validate_subject_type(str(row["subject_type"]))
+            sid = str(row["subject_id"])
             if not system_worker:
                 self._verify_actor_authority(
                     conn,
                     tid,
                     effective_actor,
                     workspace_id=wid,
-                    subject_type=str(row["subject_type"]),
-                    subject_id=str(row["subject_id"]),
+                    subject_type=stype,
+                    subject_id=sid,
                     job_created_by=str(row["created_by"]),
                     job_workspace_id=str(row["workspace_id"]) if row.get("workspace_id") is not None else None,
                 )
@@ -3764,6 +4553,19 @@ class PrivacyService:
                     "ERASURE_JOB_NOT_RESUMABLE",
                     f"Erasure job {jid} cannot be resumed from status '{status}'",
                 )
+            else:
+                # R17-04 Item 3: Fail-closed if a legal hold was placed mid-erasure!
+                active_holds = self._find_active_legal_holds(conn, tid, stype, sid, now=effective_now, for_share=True)
+                if active_holds:
+                    return self._block_erasure_job_for_legal_hold(
+                        conn,
+                        tenant_id=tid,
+                        job_id=jid,
+                        subject_type=stype,
+                        subject_id=sid,
+                        actor_id=effective_actor,
+                        active_holds=active_holds,
+                    )
 
         return self._finish_erasure_steps(
             tid,
@@ -3773,6 +4575,9 @@ class PrivacyService:
             lease_owner=lease_owner,
             now=effective_now,
             blob_unlink_fn=blob_unlink_fn,
+            allow_missing_blob_root=allow_missing_blob_root,
+            tombstone_log_path=tombstone_log_path,
+            tombstone_hmac_key=tombstone_hmac_key,
         )
 
     # ------------------------------------------------------------------
@@ -3943,6 +4748,17 @@ class PrivacyService:
         """Create or update an explicit opt-in tenant retention policy for a data category."""
         tid = _validate_uuid(tenant_id, "tenant_id")
         cat = _validate_retention_category(data_category)
+        if cat not in SUPPORTED_RETENTION_CATEGORIES:
+            raise PrivacyValidationError(
+                "RETENTION_CATEGORY_UNSUPPORTED",
+                f"Retention deletion is not supported for retained-with-justification category '{cat}'; "
+                f"supported categories: {sorted(SUPPORTED_RETENTION_CATEGORIES)}",
+                detail={
+                    "dataCategory": cat,
+                    "supportedCategories": sorted(SUPPORTED_RETENTION_CATEGORIES),
+                    "unsupportedCategories": [cat],
+                },
+            )
         aid = _validate_uuid(actor_id, "actor_id")
         if not isinstance(retention_days, int) or isinstance(retention_days, bool):
             raise PrivacyValidationError("INVALID_RETENTION_DAYS", "retention_days must be an integer")
@@ -4059,10 +4875,12 @@ class PrivacyService:
         resource_governor: ResourceGovernor | None = None,
         now: datetime | None = None,
         lease_owner: str = "retention-gc",
+        existing_job_id: str | None = None,
     ) -> dict[str, Any]:
         """Run bounded opt-in retention GC respecting ResourceGovernor, legal holds (with expiry/cascade), and cursors."""
         tid = _validate_uuid(tenant_id, "tenant_id")
         aid = _validate_uuid(actor_id, "actor_id")
+        ex_jid = _validate_optional_uuid(existing_job_id, "existing_job_id")
         if (
             not isinstance(batch_limit, int)
             or isinstance(batch_limit, bool)
@@ -4074,8 +4892,72 @@ class PrivacyService:
                 f"batch_limit must be an integer between 1 and {MAX_GC_BATCH_LIMIT}",
             )
 
-        job_id = uuid7()
+        job_id = ex_jid or uuid7()
         effective_now = _ensure_utc(now)
+
+        def _persist_gc_job(
+            conn: psycopg.Connection[Row],
+            *,
+            status_val: str,
+            receipt_payload: dict[str, Any],
+            error_code_val: str | None = None,
+            mark_started: bool = False,
+            mark_completed: bool = False,
+        ) -> Row:
+            if ex_jid is not None:
+                upd = conn.execute(
+                    f"""
+                    UPDATE agent.privacy_jobs
+                    SET status = %s,
+                        receipt_json = %s::jsonb,
+                        error_code = %s,
+                        lease_owner = NULL,
+                        lease_expires_at = NULL,
+                        started_at = CASE WHEN %s THEN COALESCE(started_at, now()) ELSE started_at END,
+                        completed_at = CASE WHEN %s THEN now() ELSE completed_at END
+                    WHERE tenant_id = %s AND id = %s AND kind = 'retention_gc'
+                    RETURNING {_JOB_SELECT_COLS}
+                    """,
+                    (
+                        status_val,
+                        json.dumps(receipt_payload),
+                        error_code_val,
+                        mark_started,
+                        mark_completed,
+                        tid,
+                        job_id,
+                    ),
+                ).fetchone()
+                if upd is not None:
+                    return upd
+            ins = conn.execute(
+                f"""
+                INSERT INTO agent.privacy_jobs (
+                    id, tenant_id, kind, subject_type, subject_id, status,
+                    preview_json, receipt_json, error_code, created_by, started_at, completed_at
+                )
+                VALUES (
+                    %s, %s, 'retention_gc', 'tenant', %s, %s,
+                    '{{}}'::jsonb, %s::jsonb, %s, %s,
+                    CASE WHEN %s THEN now() ELSE NULL END,
+                    CASE WHEN %s THEN now() ELSE NULL END
+                )
+                RETURNING {_JOB_SELECT_COLS}
+                """,
+                (
+                    job_id,
+                    tid,
+                    tid,
+                    status_val,
+                    json.dumps(receipt_payload),
+                    error_code_val,
+                    aid,
+                    mark_started,
+                    mark_completed,
+                ),
+            ).fetchone()
+            assert ins is not None
+            return ins
 
         # 1. ResourceGovernor backpressure admission check
         lease = None
@@ -4099,21 +4981,15 @@ class PrivacyService:
                     "retryAfterS": exc.retry_after_s,
                     "batchLimit": batch_limit,
                     "deletedCounts": {},
+                    "unsupportedCategories": [],
                 }
                 with self._db.tx(tenant=tid) as conn:
-                    row = conn.execute(
-                        f"""
-                        INSERT INTO agent.privacy_jobs (
-                            id, tenant_id, kind, subject_type, subject_id, status,
-                            preview_json, receipt_json, error_code, created_by
-                        )
-                        VALUES (%s, %s, 'retention_gc', 'tenant', %s, 'queued',
-                                '{{}}'::jsonb, %s::jsonb, %s, %s)
-                        RETURNING {_JOB_SELECT_COLS}
-                        """,
-                        (job_id, tid, tid, json.dumps(deferred_receipt), exc.reason, aid),
-                    ).fetchone()
-                    assert row is not None
+                    row = _persist_gc_job(
+                        conn,
+                        status_val="queued",
+                        receipt_payload=deferred_receipt,
+                        error_code_val=exc.reason,
+                    )
                     job_dict = _serialize_job(row)
                 metrics.record_privacy_job("retention_gc", "deferred")
                 return {
@@ -4124,6 +5000,7 @@ class PrivacyService:
                     "retryAfterS": exc.retry_after_s,
                     "skippedLegalHold": False,
                     "deletedCounts": {},
+                    "unsupportedCategories": [],
                     "totalDeleted": 0,
                     "receipt": deferred_receipt,
                     "job": job_dict,
@@ -4132,6 +5009,45 @@ class PrivacyService:
         try:
             with self._db.tx(tenant=tid) as conn:
                 self._acquire_tenant_hold_lock(conn, tid)
+
+                if ex_jid is not None:
+                    existing_row = conn.execute(
+                        f"""
+                        SELECT {_JOB_SELECT_COLS}
+                        FROM agent.privacy_jobs
+                        WHERE tenant_id = %s AND id = %s AND kind = 'retention_gc'
+                        FOR UPDATE
+                        """,
+                        (tid, ex_jid),
+                    ).fetchone()
+                    if existing_row is None:
+                        raise PrivacyNotFoundError("PRIVACY_JOB_NOT_FOUND", f"Retention GC job {ex_jid} not found")
+                    if str(existing_row["status"]) == "completed":
+                        rec_done = dict(existing_row.get("receipt_json") or {})
+                        return {
+                            "jobId": ex_jid,
+                            "status": "completed",
+                            "deferred": False,
+                            "skippedLegalHold": False,
+                            "deletedCounts": dict(rec_done.get("deletedCounts") or {}),
+                            "unsupportedCategories": list(rec_done.get("unsupportedCategories") or []),
+                            "totalDeleted": int(rec_done.get("totalDeleted") or 0),
+                            "receipt": rec_done,
+                            "job": _serialize_job(existing_row),
+                        }
+                    if str(existing_row["status"]) == "running":
+                        l_exp = existing_row.get("lease_expires_at")
+                        if l_exp is not None and _ensure_utc(l_exp) > effective_now:
+                            raise PrivacyConflictError(
+                                "RETENTION_JOB_IN_PROGRESS",
+                                f"Retention GC job {ex_jid} is actively leased",
+                            )
+                    prior_rec = dict(existing_row.get("receipt_json") or {})
+                    if (
+                        isinstance(prior_rec.get("batchLimit"), int)
+                        and 1 <= prior_rec["batchLimit"] <= MAX_GC_BATCH_LIMIT
+                    ):
+                        batch_limit = min(batch_limit, int(prior_rec["batchLimit"]))
 
                 # 2. Check active non-expired legal holds in this tenant
                 all_active_holds = conn.execute(
@@ -4161,21 +5077,17 @@ class PrivacyService:
                         "skippedLegalHold": True,
                         "activeLegalHolds": tenant_holds,
                         "deletedCounts": {},
+                        "unsupportedCategories": [],
                         "totalDeleted": 0,
                     }
-                    row = conn.execute(
-                        f"""
-                        INSERT INTO agent.privacy_jobs (
-                            id, tenant_id, kind, subject_type, subject_id, status,
-                            preview_json, receipt_json, error_code, created_by, completed_at
-                        )
-                        VALUES (%s, %s, 'retention_gc', 'tenant', %s, 'blocked_legal_hold',
-                                '{{}}'::jsonb, %s::jsonb, 'LEGAL_HOLD_ACTIVE', %s, now())
-                        RETURNING {_JOB_SELECT_COLS}
-                        """,
-                        (job_id, tid, tid, json.dumps(hold_receipt), aid),
-                    ).fetchone()
-                    assert row is not None
+                    row = _persist_gc_job(
+                        conn,
+                        status_val="blocked_legal_hold",
+                        receipt_payload=hold_receipt,
+                        error_code_val="LEGAL_HOLD_ACTIVE",
+                        mark_started=True,
+                        mark_completed=True,
+                    )
                     job_dict = _serialize_job(row)
                     metrics.record_privacy_job("retention_gc", "blocked_legal_hold")
                     return {
@@ -4185,6 +5097,7 @@ class PrivacyService:
                         "skippedLegalHold": True,
                         "activeLegalHolds": tenant_holds,
                         "deletedCounts": {},
+                        "unsupportedCategories": [],
                         "totalDeleted": 0,
                         "receipt": hold_receipt,
                         "job": job_dict,
@@ -4207,17 +5120,35 @@ class PrivacyService:
                 ).fetchall()
 
                 deleted_counts: dict[str, int] = {}
-                skipped_retained_categories: list[str] = []
+                unsupported_categories: list[str] = []
                 remaining = batch_limit
                 truncated = False
 
                 for pol in policies:
-                    if remaining <= 0:
-                        truncated = True
-                        break
                     category = str(pol["data_category"])
                     days = int(pol["retention_days"])
                     cutoff = effective_now - timedelta(days=days)
+
+                    # R17-04 Items 6 & 7: Unsupported / retained-with-justification categories are NEVER
+                    # counted in deletedCounts or silently marked completed!
+                    if category not in SUPPORTED_RETENTION_CATEGORIES:
+                        unsupported_categories.append(category)
+                        self._update_retention_cursor(
+                            conn,
+                            tenant_id=tid,
+                            data_category=category,
+                            status="idle",
+                            cursor_ts=None,
+                            lease_owner=None,
+                            lease_expires_at=None,
+                            last_error="RETENTION_CATEGORY_UNSUPPORTED",
+                        )
+                        continue
+
+                    if remaining <= 0:
+                        truncated = True
+                        break
+
                     cat_deleted = 0
 
                     if category == "messages":
@@ -4369,8 +5300,6 @@ class PrivacyService:
                             cat_deleted += n_mem
                             remaining -= n_mem
 
-                    if category not in ("messages", "artifacts", "memories"):
-                        skipped_retained_categories.append(category)
                     deleted_counts[category] = cat_deleted
                     self._update_retention_cursor(
                         conn,
@@ -4396,23 +5325,19 @@ class PrivacyService:
                     "batchLimit": batch_limit,
                     "truncatedByBatchLimit": truncated,
                     "deletedCounts": deleted_counts,
-                    "skippedRetainedCategories": skipped_retained_categories,
+                    "unsupportedCategories": unsupported_categories,
+                    "skippedRetainedCategories": unsupported_categories,
                     "totalDeleted": total_deleted,
                     "executedAt": effective_now.isoformat(),
                 }
-                row = conn.execute(
-                    f"""
-                    INSERT INTO agent.privacy_jobs (
-                        id, tenant_id, kind, subject_type, subject_id, status,
-                        preview_json, receipt_json, created_by, started_at, completed_at
-                    )
-                    VALUES (%s, %s, 'retention_gc', 'tenant', %s, 'completed',
-                            '{{}}'::jsonb, %s::jsonb, %s, now(), now())
-                    RETURNING {_JOB_SELECT_COLS}
-                    """,
-                    (job_id, tid, tid, json.dumps(receipt), aid),
-                ).fetchone()
-                assert row is not None
+                row = _persist_gc_job(
+                    conn,
+                    status_val="completed",
+                    receipt_payload=receipt,
+                    error_code_val=None,
+                    mark_started=True,
+                    mark_completed=True,
+                )
                 self._record_privacy_audit(
                     conn,
                     tenant_id=tid,
@@ -4423,6 +5348,7 @@ class PrivacyService:
                     detail={
                         "enabledPolicyCount": len(policies),
                         "totalDeleted": total_deleted,
+                        "unsupportedCategories": unsupported_categories,
                         "batchLimit": batch_limit,
                     },
                 )
@@ -4440,6 +5366,8 @@ class PrivacyService:
                 "batchLimit": batch_limit,
                 "truncatedByBatchLimit": truncated,
                 "deletedCounts": deleted_counts,
+                "unsupportedCategories": unsupported_categories,
+                "skippedRetainedCategories": unsupported_categories,
                 "totalDeleted": total_deleted,
                 "receipt": receipt,
                 "job": job_dict,
@@ -4449,7 +5377,7 @@ class PrivacyService:
                 resource_governor.release(lease, run_id=job_id, lease_epoch=1)
 
     # ------------------------------------------------------------------
-    # R16-05 — Worker Scheduled Maintenance Tick
+    # R16-05 & R17-04 — Worker Scheduled Maintenance Tick
     # ------------------------------------------------------------------
 
     def run_scheduled_maintenance(
@@ -4461,16 +5389,64 @@ class PrivacyService:
         batch_limit: int = DEFAULT_GC_BATCH_LIMIT,
         max_items: int = 20,
         now: datetime | None = None,
+        allow_missing_blob_root: bool = False,
+        tombstone_log_path: str | Path | None = None,
+        tombstone_hmac_key: bytes | str | Mapping[str, bytes] | None = None,
     ) -> dict[str, int]:
-        """Process queued/expired DSAR exports, partial/retryable erasures, and opt-in retention GC."""
+        """Process queued/expired DSAR exports, partial/retryable erasures, queued retention jobs, and opt-in retention GC."""
+        effective_now = _ensure_utc(now)
+        eff_max = max(1, min(int(max_items), 200))
         summary = {"dsarProcessed": 0, "erasureResumed": 0, "retentionGcRuns": 0, "errors": 0}
+        tenant_ids: list[str] = []
         with self._db.conn() as conn:
             work_items = conn.execute(
                 "SELECT work_kind, tenant_id, job_id, data_category FROM agent.privacy_list_pending_work(%s)",
-                (max(1, min(int(max_items), 200)),),
+                (eff_max,),
             ).fetchall()
+            if _can_query_table(conn, "agent.tenants", "SELECT"):
+                trows = conn.execute(
+                    "SELECT id FROM agent.tenants ORDER BY created_at ASC LIMIT %s", (eff_max,)
+                ).fetchall()
+                tenant_ids = [str(r["id"]) for r in trows]
 
+        # R17-04 Item 5: Reliably discover and drain any queued / lease-expired retention_gc jobs first
         seen_gc_tenants: set[str] = set()
+        candidate_tenants = list(dict.fromkeys([*(str(i["tenant_id"]) for i in work_items), *tenant_ids]))
+        for tid in candidate_tenants:
+            try:
+                queued_jobs: list[Row] = []
+                with self._db.tx(tenant=tid) as conn:
+                    queued_jobs = conn.execute(
+                        """
+                        SELECT id, created_by
+                        FROM agent.privacy_jobs
+                        WHERE tenant_id = %s
+                          AND kind = 'retention_gc'
+                          AND (
+                              status = 'queued'
+                              OR (status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at <= %s)
+                          )
+                        ORDER BY created_at ASC
+                        LIMIT %s
+                        """,
+                        (tid, effective_now, eff_max),
+                    ).fetchall()
+                for qj in queued_jobs:
+                    res_q = self.run_retention_gc(
+                        tid,
+                        str(qj["created_by"]),
+                        batch_limit=batch_limit,
+                        resource_governor=resource_governor,
+                        now=effective_now,
+                        lease_owner=worker_id,
+                        existing_job_id=str(qj["id"]),
+                    )
+                    seen_gc_tenants.add(tid)
+                    if not res_q.get("deferred"):
+                        summary["retentionGcRuns"] += 1
+            except Exception:
+                summary["errors"] += 1
+
         for item in work_items:
             kind = str(item["work_kind"])
             tid = str(item["tenant_id"])
@@ -4484,20 +5460,24 @@ class PrivacyService:
                         lease_owner=worker_id,
                         resource_governor=resource_governor,
                         include_inline_bundle=False,
-                        now=now,
+                        now=effective_now,
                     )
                     if not res.get("deferred"):
                         summary["dsarProcessed"] += 1
                 elif kind == "erasure_resume" and jid is not None:
-                    self.resume_erasure_job(
+                    res_er = self.resume_erasure_job(
                         tid,
                         jid,
                         blob_root=blob_root,
                         lease_owner=worker_id,
-                        now=now,
+                        now=effective_now,
                         system_worker=True,
+                        allow_missing_blob_root=allow_missing_blob_root,
+                        tombstone_log_path=tombstone_log_path,
+                        tombstone_hmac_key=tombstone_hmac_key,
                     )
-                    summary["erasureResumed"] += 1
+                    if not res_er.get("leaseContended"):
+                        summary["erasureResumed"] += 1
                 elif kind == "retention_gc" and tid not in seen_gc_tenants:
                     seen_gc_tenants.add(tid)
                     res_gc = self.run_retention_gc(
@@ -4505,7 +5485,7 @@ class PrivacyService:
                         tid,
                         batch_limit=batch_limit,
                         resource_governor=resource_governor,
-                        now=now,
+                        now=effective_now,
                         lease_owner=worker_id,
                     )
                     if not res_gc.get("deferred"):
@@ -4513,3 +5493,290 @@ class PrivacyService:
             except Exception:
                 summary["errors"] += 1
         return summary
+
+
+# ---------------------------------------------------------------------------
+# R17-03 — Post-Restore Erasure Tombstone Reconciliation
+# ---------------------------------------------------------------------------
+
+
+def _normalize_blob_roots(blob_root: Path | str | Iterable[Path | str] | None) -> list[Path]:
+    if blob_root is None:
+        return []
+    if isinstance(blob_root, Path | str):
+        raw = str(blob_root).strip()
+        return [Path(raw)] if raw else []
+    roots: list[Path] = []
+    seen: set[str] = set()
+    for item in blob_root:
+        raw = str(item).strip()
+        if not raw:
+            continue
+        p = Path(raw)
+        key = str(p.resolve())
+        if key not in seen:
+            seen.add(key)
+            roots.append(p)
+    return roots
+
+
+def reapply_erasure_tombstones(
+    db: Database | str,
+    *,
+    tombstone_log_path: str | Path | None = None,
+    hmac_key: bytes | str | Mapping[str, bytes] | None = None,
+    blob_root: Path | str | Iterable[Path | str] | None = None,
+    require_log: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Verify the external HMAC-SHA256 erasure tombstone ledger and re-apply all tombstones before service resume.
+
+    Fail-closed on missing log (when `require_log=True`), tampered HMAC, corrupt JSON, or incomplete reconciliation.
+    Reconciles tombstones created both before and after the restored backup across DB tables, restored blobs,
+    memory records, and semantic vectors while preserving active legal holds and compliance audit records.
+    """
+    effective_now = _ensure_utc(now)
+    eff_log_path = _resolve_tombstone_log_path(tombstone_log_path)
+    if eff_log_path is None:
+        if require_log:
+            raise ErasureTombstoneError(
+                "TOMBSTONE_LOG_NOT_CONFIGURED",
+                "External erasure tombstone log path is required but not configured",
+            )
+        return {
+            "reconciled": False,
+            "tombstoneLogPath": None,
+            "externalTombstoneCount": 0,
+            "tombstonesProcessed": 0,
+            "reappliedDeletedRows": 0,
+            "reappliedDeletedBlobs": [],
+            "ensuredDbTombstones": 0,
+            "skippedLegalHoldCount": 0,
+            "skippedMissingTenantCount": 0,
+            "skippedReason": "log_not_configured",
+        }
+
+    ext_log = ErasureTombstoneLog(eff_log_path, hmac_key=hmac_key)
+    external_entries = ext_log.read_verified(require_exists=require_log)
+
+    owns_db = isinstance(db, str)
+    db_inst: Database = Database(db) if isinstance(db, str) else db
+    blob_roots = _normalize_blob_roots(blob_root)
+    svc = PrivacyService(db_inst)
+
+    # Combine external ledger tombstones with any pre-backup DB tombstones already present in the restored DB
+    merged: dict[tuple[str, str, str, str], dict[str, Any]] = {}
+    for entry in external_entries:
+        key = (
+            str(entry["tenantId"]),
+            str(entry["subjectType"]),
+            str(entry["subjectId"]),
+            str(entry["jobId"]),
+        )
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = {
+                "tombstoneId": str(entry["tombstoneId"]),
+                "tenantId": key[0],
+                "subjectType": key[1],
+                "subjectId": key[2],
+                "jobId": key[3],
+                "receiptSha256": str(entry["receiptSha256"]),
+                "erasedAt": str(entry["erasedAt"]),
+                "stores": sorted({str(s) for s in entry["stores"] if str(s) in ERASABLE_STORE_IDS}),
+                "source": "external_ledger",
+            }
+        else:
+            existing["stores"] = sorted(
+                set(existing["stores"]) | {str(s) for s in entry["stores"] if str(s) in ERASABLE_STORE_IDS}
+            )
+
+    try:
+        # Discover any pre-backup tombstones already present in agent.privacy_erasure_tombstones
+        db_tenants: set[str] = set()
+        with db_inst.conn() as conn:
+            if _can_query_table(conn, "agent.tenants", "SELECT"):
+                for tr in conn.execute("SELECT id FROM agent.tenants").fetchall():
+                    db_tenants.add(str(tr["id"]))
+
+        for tid in sorted(db_tenants):
+            with db_inst.tx(tenant=tid) as conn:
+                if not _can_query_table(conn, "agent.privacy_erasure_tombstones", "SELECT"):
+                    continue
+                trows = conn.execute(
+                    """
+                    SELECT tenant_id, subject_type, subject_id, job_id, store_id, erased_at, receipt_sha256
+                    FROM agent.privacy_erasure_tombstones
+                    WHERE tenant_id = %s
+                    ORDER BY erased_at ASC
+                    """,
+                    (tid,),
+                ).fetchall()
+                for tr in trows:
+                    key = (
+                        str(tr["tenant_id"]),
+                        str(tr["subject_type"]),
+                        str(tr["subject_id"]),
+                        str(tr["job_id"]),
+                    )
+                    store_id = str(tr["store_id"])
+                    if store_id not in ERASABLE_STORE_IDS:
+                        continue
+                    existing = merged.get(key)
+                    if existing is None:
+                        merged[key] = {
+                            "tombstoneId": uuid7(),
+                            "tenantId": key[0],
+                            "subjectType": key[1],
+                            "subjectId": key[2],
+                            "jobId": key[3],
+                            "receiptSha256": str(tr["receipt_sha256"]),
+                            "erasedAt": _iso(tr["erased_at"]) or effective_now.isoformat(),
+                            "stores": [store_id],
+                            "source": "db_pre_backup",
+                        }
+                    elif store_id not in existing["stores"]:
+                        existing["stores"] = sorted([*existing["stores"], store_id])
+
+        tombstones_processed = 0
+        total_reapplied_rows = 0
+        reapplied_blobs: list[str] = []
+        ensured_db_tombstones = 0
+        skipped_legal_holds = 0
+        skipped_missing_tenant = 0
+
+        for item in merged.values():
+            tid = item["tenantId"]
+            stype = _validate_subject_type(item["subjectType"])
+            sid = item["subjectId"]
+            jid = item["jobId"]
+            receipt_sha = item["receiptSha256"]
+            erased_at_raw = item["erasedAt"]
+            try:
+                erased_at_dt = _ensure_utc(datetime.fromisoformat(erased_at_raw.replace("Z", "+00:00")))
+            except ValueError:
+                erased_at_dt = effective_now
+            target_stores = item["stores"] or sorted(ERASABLE_STORE_IDS)
+            storage_keys: list[str] = []
+
+            if tid not in db_tenants:
+                skipped_missing_tenant += 1
+            else:
+                with db_inst.tx(tenant=tid) as conn:
+                    svc._acquire_tenant_hold_lock(conn, tid)
+                    active_holds = svc._find_active_legal_holds(
+                        conn, tid, stype, sid, now=effective_now, for_share=True
+                    )
+                    if active_holds:
+                        skipped_legal_holds += 1
+                        continue
+
+                    storage_keys = svc._collect_subject_storage_keys(conn, tid, stype, sid)
+                    del_by_store, _, extra_keys = svc._execute_db_erasure_stores(
+                        conn,
+                        tid,
+                        stype,
+                        sid,
+                        jid,
+                        record_steps=False,
+                    )
+                    storage_keys = sorted(set(storage_keys) | set(extra_keys))
+                    total_reapplied_rows += sum(del_by_store.values())
+
+                    # Fail-closed verification: zero residual rows across all DB target stores
+                    residual = svc._verify_db_erasure_stores(conn, tid, stype, sid)
+                    nonzero = {k: v for k, v in residual.items() if v > 0}
+                    if nonzero:
+                        raise ErasureTombstoneError(
+                            "TOMBSTONE_RECONCILE_INCOMPLETE",
+                            f"Post-restore erasure tombstone reconciliation left residual rows for {stype}:{sid}: {nonzero}",
+                            detail={"residual": nonzero, "jobId": jid},
+                        )
+
+                    # Ensure parent privacy_jobs row exists so FK on privacy_erasure_tombstones.job_id is satisfied
+                    reconciled_receipt = {
+                        "jobId": jid,
+                        "kind": "erasure",
+                        "tenantId": tid,
+                        "subjectType": stype,
+                        "subjectId": sid,
+                        "receiptSha256": receipt_sha,
+                        "reconciledAfterRestore": True,
+                        "reconciledAt": effective_now.isoformat(),
+                    }
+                    conn.execute(
+                        """
+                        INSERT INTO agent.privacy_jobs (
+                            id, tenant_id, kind, subject_type, subject_id, status,
+                            preview_json, receipt_json, created_by, started_at, completed_at
+                        )
+                        VALUES (%s, %s, 'erasure', %s, %s, 'completed', '{}'::jsonb, %s::jsonb, %s, %s, %s)
+                        ON CONFLICT (id) DO NOTHING
+                        """,
+                        (jid, tid, stype, sid, json.dumps(reconciled_receipt), sid, erased_at_dt, erased_at_dt),
+                    )
+
+                    # Ensure tombstone records exist in agent.privacy_erasure_tombstones for all erased stores
+                    for store_id in target_stores:
+                        cur_ts = conn.execute(
+                            """
+                            INSERT INTO agent.privacy_erasure_tombstones (
+                                id, tenant_id, subject_type, subject_id, store_id, erased_at, job_id, receipt_sha256
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                            ON CONFLICT (tenant_id, subject_type, subject_id, store_id, job_id) DO NOTHING
+                            """,
+                            (uuid7(), tid, stype, sid, store_id, erased_at_dt, jid, receipt_sha),
+                        )
+                        ensured_db_tombstones += max(0, cur_ts.rowcount)
+
+                    # Preserve audit_records and append reconciliation audit entry
+                    svc._record_privacy_audit(
+                        conn,
+                        tenant_id=tid,
+                        actor_id=sid,
+                        action_code="PRIVACY_ERASURE_TOMBSTONE_REAPPLIED",
+                        target_type="privacy_job",
+                        target_ref=jid,
+                        detail={
+                            "subjectType": stype,
+                            "subjectId": sid,
+                            "reappliedDeletedRows": sum(del_by_store.values()),
+                            "tombstoneId": item["tombstoneId"],
+                        },
+                    )
+
+            # Re-apply deletion on all restored blob roots
+            for root in blob_roots:
+                resolved_root = root.resolve()
+                for bp in _discover_subject_blobs(root, tid, stype, sid, storage_keys):
+                    try:
+                        bp.unlink(missing_ok=True)
+                        if bp.exists():
+                            raise ErasureTombstoneError(
+                                "TOMBSTONE_BLOB_RECONCILE_FAILED",
+                                f"Failed to unlink restored blob during tombstone reconciliation: {bp}",
+                            )
+                        reapplied_blobs.append(bp.relative_to(resolved_root).as_posix())
+                    except OSError as exc:
+                        raise ErasureTombstoneError(
+                            "TOMBSTONE_BLOB_RECONCILE_FAILED",
+                            f"OS error unlinking restored blob during tombstone reconciliation: {exc}",
+                        ) from exc
+
+            tombstones_processed += 1
+
+        return {
+            "reconciled": True,
+            "tombstoneLogPath": str(eff_log_path),
+            "externalTombstoneCount": len(external_entries),
+            "tombstonesProcessed": tombstones_processed,
+            "reappliedDeletedRows": total_reapplied_rows,
+            "reappliedDeletedBlobs": sorted(set(reapplied_blobs)),
+            "ensuredDbTombstones": ensured_db_tombstones,
+            "skippedLegalHoldCount": skipped_legal_holds,
+            "skippedMissingTenantCount": skipped_missing_tenant,
+        }
+    finally:
+        if owns_db:
+            db_inst.close()

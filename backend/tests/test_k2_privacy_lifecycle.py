@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import os
 import resource
 import threading
 import tracemalloc
@@ -22,6 +23,8 @@ from aiagent_core.privacy import (
     DSAR_EXPORT_STORE_KEYS,
     ERASABLE_STORE_IDS,
     PRIVACY_DATA_INVENTORY,
+    SUPPORTED_RETENTION_CATEGORY_TARGETS,
+    ErasureTombstoneError,
     PrivacyConflictError,
     PrivacyError,
     PrivacyForbiddenError,
@@ -30,6 +33,7 @@ from aiagent_core.privacy import (
     PrivacyValidationError,
     _scrub_secrets,
     compute_confirm_token_hash,
+    reapply_erasure_tombstones,
 )
 from aiagent_core.resources import ResourceGovernor
 from aiagent_domain import uuid7
@@ -908,6 +912,7 @@ def test_r16_01_privacy_job_authority_closure_all_7_gates(
         prev_exp["confirmToken"],
         u2["userId"],
         workspace_id=u2["workspaceId"],
+        blob_root=tmp_path,
         now=now_t + timedelta(seconds=10),
     )
     assert ok_conf["status"] == "completed"
@@ -963,6 +968,7 @@ def test_r16_01_privacy_job_authority_closure_all_7_gates(
             prev_race["confirmToken"],
             u2["userId"],
             workspace_id=u2["workspaceId"],
+            blob_root=tmp_path,
         )
 
     t1 = threading.Thread(target=_run_hold)
@@ -1845,3 +1851,681 @@ def test_r16_rev_005_legal_holds_list_filters_non_admin_callers(
     resp_admin = client.get("/v1/privacy/legal-holds", headers=h_admin)
     assert resp_admin.status_code == 200
     assert len(resp_admin.json()["legalHolds"]) == 4
+
+
+# ---------------------------------------------------------------------------
+# 13. R17-03 — Restore-Safe Erasure E2E (Backup -> Erasure -> Restore -> Zero Reappearance)
+# ---------------------------------------------------------------------------
+
+
+def test_r17_03_restore_safe_erasure_e2e_backup_before_erasure_and_fail_closed(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R17-03: Backup A before Erasure -> Erasure -> Restore Backup A -> zero reappearance across DB/Blob/Memory/Embedding."""
+    from aiagent_core import ops
+
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    t = admin.provision_tenant(pg.owner)
+    u_other = admin.add_user(pg.owner, t["tenantId"])
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    now = datetime.now(UTC)
+
+    # 1. Seed user data across ALL stores: DB (ui_messages, ui_notes) + Blob + Memory + Embedding + Legal Hold (other user) + Audit
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=tid,
+        user_id=uid,
+        workspace_id=wid,
+        message_content="R17-03 private message before backup",
+        note_body="R17-03 private note before backup",
+        created_at=now,
+    )
+    blob_root = tmp_path / "live_blobs"
+    user_blob = blob_root / tid / uid / "sensitive_doc.bin"
+    user_blob.parent.mkdir(parents=True, exist_ok=True)
+    user_blob.write_bytes(b"SENSITIVE-USER-BLOB-PAYLOAD-R17-03")
+
+    task_id = _seed_task_with_goal(
+        dbs["api"], tenant_id=tid, user_id=uid, workspace_id=wid, goal_text="R17-03 memory task"
+    )
+    mem_id = uuid7()
+    run_id = uuid7()
+    ctx_art_id = uuid7()
+    digest64 = sha256_bytes(b"r17-03-memory-payload")
+    with psycopg.connect(pg.owner, autocommit=True) as oconn:
+        oconn.execute(
+            """
+            INSERT INTO agent.runs (tenant_id, id, task_id, attempt_no, status_code, input_goal_revision)
+            VALUES (%s, %s, %s, 1, 'SUCCEEDED', 1)
+            """,
+            (tid, run_id, task_id),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.context_artifacts (
+                tenant_id, id, task_id, run_id, owner_user_id, kind,
+                content_sha256, byte_length, nonce, ciphertext, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, 'raw', %s, 12, %s, %s, %s)
+            """,
+            (
+                tid,
+                ctx_art_id,
+                task_id,
+                run_id,
+                uid,
+                digest64,
+                b"123456789012",
+                b"encryptedmem",
+                now + timedelta(days=7),
+            ),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_scope_epochs (tenant_id, owner_user_id, task_id, source_epoch)
+            VALUES (%s, %s, %s, 1)
+            ON CONFLICT DO NOTHING
+            """,
+            (tid, uid, task_id),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_records (
+                tenant_id, owner_user_id, task_id, id, source_artifact_id, projection_artifact_id,
+                recipient, consent_basis, observed_at, expires_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, 'user', 'user_explicit', %s, %s)
+            """,
+            (tid, uid, task_id, mem_id, ctx_art_id, ctx_art_id, now, now + timedelta(days=7)),
+        )
+        oconn.execute(
+            """
+            INSERT INTO agent.memory_semantic_vectors (
+                tenant_id, owner_user_id, task_id, memory_id, revision, source_epoch,
+                restore_incarnation, embedding_model_version, content_digest, vector_dims, embedding_json
+            )
+            VALUES (%s, %s, %s, %s, 1, 1, 1, 'embed-v1', %s, 3, '[0.4, 0.5, 0.6]'::jsonb)
+            """,
+            (tid, uid, task_id, mem_id, digest64),
+        )
+
+    owner_svc = PrivacyService(dbs["owner"])
+    # Place an active legal hold on a different user so we verify active legal holds survive restore reconciliation
+    other_hold = owner_svc.place_legal_hold(tid, "user", u_other["userId"], "Retain other user hold", uid)
+
+    # 2. Take Backup A (encrypted) BEFORE Erasure!
+    repo_root = tmp_path / "repo"
+    (repo_root / "deploy" / "compose").mkdir(parents=True, exist_ok=True)
+    paths = ops.DeployPaths.from_repo(
+        repo_root,
+        secrets_dir=tmp_path / "secrets",
+        isolation_file=tmp_path / "isolation.json",
+        audit_log_file=tmp_path / "ops-audit.jsonl",
+    )
+    backup_key = os.urandom(32)
+    tombstone_hmac_key = os.urandom(32)
+    tombstone_log = tmp_path / "external_tombstones" / "erasure-tombstones.jsonl"
+    backup_a_dir = tmp_path / "backup_a"
+
+    b_summary = ops.backup(
+        paths,
+        pg.owner,
+        backup_a_dir,
+        artifact_dirs={"blobs": blob_root},
+        db_format="logical",
+        encryption_key=backup_key,
+    )
+    assert b_summary["backupSucceeded"] is True
+
+    # 3. Execute Erasure to completion (writing external HMAC-SHA256 signed tombstone ledger)
+    prev = owner_svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=blob_root)
+    assert prev["status"] == "previewed"
+    conf = owner_svc.confirm_erasure(
+        tid,
+        prev["jobId"],
+        prev["confirmToken"],
+        uid,
+        workspace_id=wid,
+        blob_root=blob_root,
+        tombstone_log_path=tombstone_log,
+        tombstone_hmac_key=tombstone_hmac_key,
+    )
+    assert conf["status"] == "completed"
+    assert not user_blob.exists()
+    assert tombstone_log.is_file()
+    ext_entry = conf["externalTombstone"]
+    for req_key in (
+        "tombstoneId",
+        "tenantId",
+        "subjectType",
+        "subjectId",
+        "jobId",
+        "receiptSha256",
+        "erasedAt",
+        "stores",
+        "hmac",
+    ):
+        assert req_key in ext_entry
+
+    # 4. Restore Backup A into an isolated DB & directory with tombstone reconciliation hook
+    isolated_db_name = f"aiagent_r1703_{uuid7().replace('-', '')[:12]}"
+    admin_url = pg.owner.rsplit("/", 1)[0] + "/postgres"
+    isolated_dsn = pg.owner.rsplit("/", 1)[0] + f"/{isolated_db_name}"
+    restored_art_dir = tmp_path / "restored_artifacts"
+
+    with psycopg.connect(admin_url, autocommit=True) as aconn:
+        aconn.execute(f'CREATE DATABASE "{isolated_db_name}"')
+    try:
+        restore_report = ops.restore(
+            paths,
+            backup_a_dir,
+            target_dsn=isolated_dsn,
+            artifact_restore_dir=restored_art_dir,
+            ack_isolated_target=True,
+            encryption_key=backup_key,
+            tombstone_log_path=tombstone_log,
+            tombstone_hmac_key=tombstone_hmac_key,
+            require_tombstone_log=True,
+        )
+        assert restore_report["restoreSucceeded"] is True
+        recon = restore_report["erasureReconciliation"]
+        assert recon["reconciled"] is True
+        assert recon["tombstonesProcessed"] >= 1
+        assert recon["reappliedDeletedRows"] >= 4  # message + note + memory + vector
+        assert recon["ensuredDbTombstones"] >= 1
+        assert any("sensitive_doc.bin" in b for b in recon["reappliedDeletedBlobs"])
+
+        # Verify ZERO reappearance across ALL target stores in restored DB & restored artifact directory!
+        restored_blob = restored_art_dir / "blobs" / tid / uid / "sensitive_doc.bin"
+        assert not restored_blob.exists(), "Erased blob reappeared after backup restore!"
+
+        with psycopg.connect(isolated_dsn, autocommit=True) as rconn:
+            assert (
+                rconn.execute(
+                    "SELECT count(*) FROM agent.ui_messages WHERE tenant_id = %s AND owner_user_id = %s",
+                    (tid, uid),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                rconn.execute(
+                    "SELECT count(*) FROM agent.ui_notes WHERE tenant_id = %s AND owner_user_id = %s",
+                    (tid, uid),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                rconn.execute(
+                    "SELECT count(*) FROM agent.memory_records WHERE tenant_id = %s AND owner_user_id = %s AND revoked_at IS NULL",
+                    (tid, uid),
+                ).fetchone()[0]
+                == 0
+            )
+            assert (
+                rconn.execute(
+                    "SELECT count(*) FROM agent.memory_semantic_vectors WHERE tenant_id = %s AND owner_user_id = %s",
+                    (tid, uid),
+                ).fetchone()[0]
+                == 0
+            )
+            # Tombstones exist in restored DB
+            tomb_cnt = rconn.execute(
+                "SELECT count(*) FROM agent.privacy_erasure_tombstones WHERE tenant_id = %s AND subject_id = %s AND job_id = %s",
+                (tid, uid, prev["jobId"]),
+            ).fetchone()[0]
+            assert tomb_cnt >= 1
+            # Active legal hold preserved
+            hold_cnt = rconn.execute(
+                "SELECT count(*) FROM agent.privacy_legal_holds WHERE tenant_id = %s AND id = %s AND released_at IS NULL",
+                (tid, other_hold["id"]),
+            ).fetchone()[0]
+            assert hold_cnt == 1
+            # Audit records preserved (including reconciliation audit entry)
+            audit_cnt = rconn.execute(
+                "SELECT count(*) FROM agent.audit_records WHERE tenant_id = %s",
+                (tid,),
+            ).fetchone()[0]
+            assert audit_cnt >= 1
+
+        # 5. Fail-closed tests: tampered HMAC, corrupt JSON, and missing log with require_log=True
+        tampered_log = tmp_path / "tampered_tombstones.jsonl"
+        orig_obj = json.loads(tombstone_log.read_text(encoding="utf-8").strip().splitlines()[0])
+        orig_obj["hmac"] = "0" * 64
+        tampered_log.write_text(json.dumps(orig_obj) + "\n", encoding="utf-8")
+
+        with pytest.raises(ErasureTombstoneError) as tam_err:
+            reapply_erasure_tombstones(
+                isolated_dsn,
+                tombstone_log_path=tampered_log,
+                hmac_key=tombstone_hmac_key,
+                require_log=True,
+            )
+        assert tam_err.value.code == "TOMBSTONE_HMAC_MISMATCH"
+
+        with pytest.raises(ops.OpsError, match="erasure tombstone log verification failed"):
+            ops.restore(
+                paths,
+                backup_a_dir,
+                target_dsn=isolated_dsn,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=tampered_log,
+                tombstone_hmac_key=tombstone_hmac_key,
+                require_tombstone_log=True,
+            )
+
+        corrupt_log = tmp_path / "corrupt_tombstones.jsonl"
+        corrupt_log.write_text("{not valid json\n", encoding="utf-8")
+        with pytest.raises(ErasureTombstoneError) as cor_err:
+            reapply_erasure_tombstones(
+                isolated_dsn,
+                tombstone_log_path=corrupt_log,
+                hmac_key=tombstone_hmac_key,
+                require_log=True,
+            )
+        assert cor_err.value.code == "TOMBSTONE_LOG_CORRUPT"
+
+        missing_log = tmp_path / "does_not_exist.jsonl"
+        with pytest.raises(ErasureTombstoneError) as miss_err:
+            reapply_erasure_tombstones(
+                isolated_dsn,
+                tombstone_log_path=missing_log,
+                hmac_key=tombstone_hmac_key,
+                require_log=True,
+            )
+        assert miss_err.value.code == "TOMBSTONE_LOG_MISSING"
+
+        with pytest.raises(ops.OpsError, match="erasure tombstone log verification failed"):
+            ops.restore(
+                paths,
+                backup_a_dir,
+                target_dsn=isolated_dsn,
+                ack_isolated_target=True,
+                encryption_key=backup_key,
+                tombstone_log_path=missing_log,
+                tombstone_hmac_key=tombstone_hmac_key,
+                require_tombstone_log=True,
+            )
+    finally:
+        with psycopg.connect(admin_url, autocommit=True) as aconn:
+            aconn.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                (isolated_db_name,),
+            )
+            aconn.execute(f'DROP DATABASE IF EXISTS "{isolated_db_name}"')
+
+
+# ---------------------------------------------------------------------------
+# 14. R17-04 — Durable Erasure & Retention Regression Hardening (All 7 Items)
+# ---------------------------------------------------------------------------
+
+
+def test_r17_04_1_blob_root_unset_fails_closed_not_completed(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R17-04 #1: Unset blob_root must NOT falsely complete erasure; marks blob step retryable (PRIVACY_STORAGE_UNCONFIGURED) and job partial."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    svc = PrivacyService(dbs["api"])
+
+    blob_file = tmp_path / tid / uid / "must_not_skip.bin"
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(b"real-user-blob")
+
+    prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=None)
+    res_unset = svc.confirm_erasure(tid, prev["jobId"], prev["confirmToken"], uid, workspace_id=wid, blob_root=None)
+    assert res_unset["status"] == "partial"
+    assert res_unset["errorCode"] == "PRIVACY_STORAGE_UNCONFIGURED"
+    blob_step = next(s for s in res_unset["steps"] if s["storeId"] == "blob_store_artifacts")
+    assert blob_step["status"] == "retryable"
+    assert blob_step["lastError"] == "PRIVACY_STORAGE_UNCONFIGURED"
+    assert blob_step["verifiedCount"] >= 1
+    assert blob_file.exists()
+
+    # In production profile, even allow_missing_blob_root=True must NOT skip!
+    monkeypatch.setenv("AIAGENT_PROFILE", "production")
+    res_prod = svc.resume_erasure_job(
+        tid, prev["jobId"], uid, workspace_id=wid, blob_root=None, allow_missing_blob_root=True
+    )
+    assert res_prod["status"] == "partial"
+    assert blob_file.exists()
+
+    # Once blob_root is configured on resume, the blob is discovered, unlinked, and job completes cleanly
+    monkeypatch.setenv("AIAGENT_PROFILE", "test")
+    res_ok = svc.resume_erasure_job(tid, prev["jobId"], uid, workspace_id=wid, blob_root=tmp_path)
+    assert res_ok["status"] == "completed"
+    assert not blob_file.exists()
+
+
+def test_r17_04_2_multi_worker_lease_contention_single_executor(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """R17-04 #2: Concurrent resume_erasure_job() on the same step acquires lease for ONLY ONE worker."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    svc = PrivacyService(dbs["api"])
+
+    blob_file = tmp_path / tid / uid / "contended.bin"
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(b"contended-blob")
+
+    prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    with pytest.raises(RuntimeError):
+        svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=tmp_path,
+            fail_after_db_commit=True,
+        )
+
+    entered_unlink = threading.Event()
+    release_unlink = threading.Event()
+    unlink_calls: list[str] = []
+    call_lock = threading.Lock()
+    results: dict[str, dict[str, Any]] = {}
+
+    def _slow_unlink(path: Path) -> None:
+        with call_lock:
+            unlink_calls.append(str(path))
+        entered_unlink.set()
+        release_unlink.wait(timeout=5)
+        path.unlink(missing_ok=True)
+
+    def _worker_a() -> None:
+        results["a"] = svc.resume_erasure_job(
+            tid,
+            prev["jobId"],
+            uid,
+            workspace_id=wid,
+            blob_root=tmp_path,
+            lease_owner="worker-a",
+            blob_unlink_fn=_slow_unlink,
+        )
+
+    def _worker_b() -> None:
+        assert entered_unlink.wait(timeout=5), "worker-a did not enter unlink in time"
+        results["b"] = svc.resume_erasure_job(
+            tid,
+            prev["jobId"],
+            uid,
+            workspace_id=wid,
+            blob_root=tmp_path,
+            lease_owner="worker-b",
+            blob_unlink_fn=_slow_unlink,
+        )
+        release_unlink.set()
+
+    t_a = threading.Thread(target=_worker_a)
+    t_b = threading.Thread(target=_worker_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=10)
+    t_b.join(timeout=10)
+
+    assert len(unlink_calls) == 1, f"Expected exactly 1 worker to execute unlink, got {len(unlink_calls)}"
+    assert results["a"]["status"] == "completed"
+    assert results["a"]["leaseAcquired"] is True
+    assert results["b"]["leaseAcquired"] is False
+    assert results["b"]["leaseContended"] is True
+    assert not blob_file.exists()
+
+
+def test_r17_04_3_legal_hold_placed_mid_erasure_fails_closed(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """R17-04 #3: Legal hold placed between erasure steps stops resume fail-closed (blocked_legal_hold) without deleting blobs."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    svc = PrivacyService(dbs["api"])
+
+    blob_file = tmp_path / tid / uid / "mid_hold_protected.bin"
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(b"protected-by-mid-erasure-hold")
+
+    prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    with pytest.raises(RuntimeError):
+        svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=tmp_path,
+            fail_after_db_commit=True,
+        )
+    assert blob_file.exists()
+
+    # Place Legal Hold mid-erasure!
+    svc.place_legal_hold(tid, "user", uid, "Mid-erasure litigation freeze", uid)
+
+    resumed = svc.resume_erasure_job(tid, prev["jobId"], uid, workspace_id=wid, blob_root=tmp_path)
+    assert resumed["status"] == "blocked_legal_hold"
+    assert resumed["blockedByLegalHold"] is True
+    assert blob_file.exists(), "Blob must NOT be deleted after mid-erasure legal hold!"
+
+
+def test_r17_04_4_new_data_created_before_erasure_finishes_detected(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """R17-04 #4: New ui_message inserted before finalization is detected by post-step verification (job stays partial until re-run clears it)."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    svc = PrivacyService(dbs["api"])
+
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=tid,
+        user_id=uid,
+        workspace_id=wid,
+        message_content="Initial message",
+        note_body="Initial note",
+    )
+    blob_file = tmp_path / tid / uid / "trigger.bin"
+    blob_file.parent.mkdir(parents=True, exist_ok=True)
+    blob_file.write_bytes(b"trigger")
+
+    prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+
+    def _unlink_and_insert_late_message(path: Path) -> None:
+        path.unlink(missing_ok=True)
+        # Simulate new user message arriving AFTER Phase 1 DB delete but BEFORE Phase 2 finalization
+        _seed_ui_message_and_note(
+            dbs["api"],
+            tenant_id=tid,
+            user_id=uid,
+            workspace_id=wid,
+            message_content="Late message arriving before erasure finalization",
+            note_body="Late note arriving before erasure finalization",
+        )
+
+    res = svc.confirm_erasure(
+        tid,
+        prev["jobId"],
+        prev["confirmToken"],
+        uid,
+        workspace_id=wid,
+        blob_root=tmp_path,
+        blob_unlink_fn=_unlink_and_insert_late_message,
+    )
+    assert res["status"] == "partial", "Job MUST NOT falsely complete when residual rows exist!"
+    assert res["errorCode"] == "RESIDUAL_DATA_DETECTED"
+    msg_step = next(s for s in res["steps"] if s["storeId"] == "pg_ui_messages")
+    assert msg_step["status"] == "retryable"
+    assert msg_step["verifiedCount"] == 1
+
+    # Re-run resume -> deletes the residual message & note, verifies 0 remaining, and completes!
+    res2 = svc.resume_erasure_job(tid, prev["jobId"], uid, workspace_id=wid, blob_root=tmp_path)
+    assert res2["status"] == "completed"
+    msg_step2 = next(s for s in res2["steps"] if s["storeId"] == "pg_ui_messages")
+    assert msg_step2["status"] == "completed"
+    assert msg_step2["verifiedCount"] == 0
+
+
+def test_r17_04_5_queued_retention_job_drained_by_scheduled_maintenance(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """R17-04 #5: Queued retention_gc jobs deferred by backpressure are reliably claimed & completed by run_scheduled_maintenance()."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    _set_user_role(pg.owner, tid, uid, "admin")
+    svc = PrivacyService(dbs["api"])
+    now = datetime.now(UTC)
+
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=tid,
+        user_id=uid,
+        workspace_id=wid,
+        message_content="Expired message for queued retention",
+        note_body="Expired note for queued retention",
+        created_at=now - timedelta(days=60),
+    )
+    svc.upsert_retention_policy(tid, "messages", 14, uid, enabled=True)
+
+    # Enter drain on ResourceGovernor to force a queued retention_gc job
+    gov_busy = ResourceGovernor()
+    gov_busy.enter_drain()
+    deferred = svc.run_retention_gc(tid, uid, resource_governor=gov_busy, now=now)
+    assert deferred["status"] == "queued"
+    assert deferred["deferred"] is True
+    queued_job_id = deferred["jobId"]
+
+    # Scheduled maintenance running under aiagent_runtime drains and completes that exact queued job!
+    runtime_svc = PrivacyService(dbs["runtime"])
+    summary = runtime_svc.run_scheduled_maintenance(
+        worker_id="r17-04-worker",
+        blob_root=tmp_path,
+        batch_limit=100,
+        max_items=20,
+        now=now,
+    )
+    assert summary["errors"] == 0
+    assert summary["retentionGcRuns"] >= 1
+
+    drained = svc.get_job(tid, queued_job_id, actor_id=uid, workspace_id=wid)
+    assert drained["status"] == "completed", f"Queued retention job was not drained: {drained}"
+    assert drained["receipt"]["totalDeleted"] >= 2
+
+
+def test_r17_04_6_retention_policy_target_alignment_and_unsupported_categories(
+    pg: Any,
+    dbs: dict[str, Database],
+) -> None:
+    """R17-04 #6: Supported categories map to real tables; unsupported/retained categories are rejected on upsert and reported in unsupportedCategories."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid = t["tenantId"], t["userId"]
+    svc = PrivacyService(dbs["api"])
+
+    # Verify every target table in SUPPORTED_RETENTION_CATEGORY_TARGETS exists in live PostgreSQL
+    with dbs["owner"].conn() as oconn:
+        for cat, tables in SUPPORTED_RETENTION_CATEGORY_TARGETS.items():
+            assert tables, f"Supported category {cat} must map to real tables"
+            for fq_table in tables:
+                exists = oconn.execute("SELECT to_regclass(%s) IS NOT NULL AS ok", (fq_table,)).fetchone()
+                assert exists is not None and exists["ok"] is True, f"Target table {fq_table} missing"
+
+    # Unsupported / retained-with-justification categories are rejected by upsert_retention_policy
+    for bad_cat in ("runs", "domain_events", "audit_logs", "privacy_jobs"):
+        with pytest.raises(PrivacyValidationError) as exc_info:
+            svc.upsert_retention_policy(tid, bad_cat, 30, uid, enabled=True)
+        assert exc_info.value.code == "RETENTION_CATEGORY_UNSUPPORTED"
+
+    # Defense-in-depth: if an unsupported category policy row already exists in DB, run_retention_gc
+    # explicitly reports it in unsupportedCategories and NEVER puts it in deletedCounts or marks cursor completed!
+    with psycopg.connect(pg.owner, autocommit=True) as oconn:
+        oconn.execute(
+            """
+            INSERT INTO agent.privacy_retention_policies (id, tenant_id, data_category, retention_days, enabled, updated_by)
+            VALUES (%s, %s, 'audit_logs', 30, true, %s)
+            """,
+            (uuid7(), tid, uid),
+        )
+    gc_res = svc.run_retention_gc(tid, uid)
+    assert "audit_logs" in gc_res["unsupportedCategories"]
+    assert "audit_logs" not in gc_res["deletedCounts"]
+    assert gc_res["totalDeleted"] == 0
+    with dbs["owner"].tx(tenant=tid) as oconn:
+        cur_row = oconn.execute(
+            "SELECT status, last_error FROM agent.privacy_retention_cursors WHERE tenant_id = %s AND data_category = 'audit_logs'",
+            (tid,),
+        ).fetchone()
+    assert cur_row is not None
+    assert cur_row["status"] != "completed"
+    assert cur_row["last_error"] == "RETENTION_CATEGORY_UNSUPPORTED"
+
+
+def test_r17_04_7_retained_and_unsupported_stores_excluded_from_success_counts(
+    pg: Any,
+    dbs: dict[str, Database],
+    tmp_path: Path,
+) -> None:
+    """R17-04 #7: deletedCounts and completedSteps ONLY count genuine erasable stores, never retained-with-justification or unsupported stores."""
+    t = admin.provision_tenant(pg.owner)
+    tid, uid, wid = t["tenantId"], t["userId"], t["workspaceId"]
+    svc = PrivacyService(dbs["api"])
+
+    _seed_ui_message_and_note(
+        dbs["api"],
+        tenant_id=tid,
+        user_id=uid,
+        workspace_id=wid,
+        message_content="Erasable message",
+        note_body="Erasable note",
+    )
+    prev = svc.preview_erasure(tid, "user", uid, uid, workspace_id=wid, blob_root=tmp_path)
+    with pytest.raises(RuntimeError):
+        svc.confirm_erasure(
+            tid,
+            prev["jobId"],
+            prev["confirmToken"],
+            uid,
+            workspace_id=wid,
+            blob_root=tmp_path,
+            fail_after_db_commit=True,
+        )
+
+    # Inject synthetic retained-with-justification & unsupported step rows into privacy_erasure_steps
+    with psycopg.connect(pg.owner, autocommit=True) as oconn:
+        oconn.execute(
+            """
+            INSERT INTO agent.privacy_erasure_steps (
+                id, tenant_id, job_id, store_id, store_kind, status, attempt_count, deleted_count, verified_count
+            )
+            VALUES
+                (%s, %s, %s, 'pg_audit_records', 'audit_log', 'completed', 1, 99, 0),
+                (%s, %s, %s, 'pg_privacy_jobs', 'postgres', 'completed', 1, 42, 0),
+                (%s, %s, %s, 'unsupported_custom_store', 'postgres', 'completed', 1, 17, 0)
+            """,
+            (uuid7(), tid, prev["jobId"], uuid7(), tid, prev["jobId"], uuid7(), tid, prev["jobId"]),
+        )
+
+    resumed = svc.resume_erasure_job(tid, prev["jobId"], uid, workspace_id=wid, blob_root=tmp_path)
+    assert resumed["status"] == "completed"
+    receipt = resumed["receipt"]
+    # Retained & unsupported stores MUST NOT appear in deletedCounts, totalDeletedRows, completedSteps, or verifiedStores
+    assert "audit_records" not in receipt["deletedCounts"]
+    assert "privacy_jobs" not in receipt["deletedCounts"]
+    assert "unsupported_custom_store" not in receipt["deletedCounts"]
+    assert receipt["totalDeletedRows"] == 2  # only the 1 ui_message + 1 ui_note!
+    assert set(receipt["completedSteps"]).issubset(ERASABLE_STORE_IDS)
+    assert set(receipt["verifiedStores"]).issubset(ERASABLE_STORE_IDS)
+    assert "pg_audit_records" in receipt["retainedWithJustificationStores"]
+    assert "pg_privacy_jobs" in receipt["retainedWithJustificationStores"]
+    assert {"pg_audit_records", "pg_privacy_jobs", "unsupported_custom_store"}.issubset(set(receipt["excludedStores"]))
