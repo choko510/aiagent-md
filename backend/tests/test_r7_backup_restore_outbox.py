@@ -874,33 +874,58 @@ def test_r17_large_dump_and_artifact_bounded_streaming_memory(
             expected_art_sha.update(blk)
     expected_art_hex = expected_art_sha.hexdigest()
 
-    bdir = tmp_path / "b_large_16m"
-    tracemalloc.start()
-    tracemalloc.reset_peak()
-    summary = backup(
-        paths,
-        pg.owner,
-        bdir,
-        artifact_dirs={"blobs": art_dir},
-        db_format="logical",
-        keyring={"k1": k1},
-        active_key_id="k1",
-    )
-    _, backup_peak_bytes = tracemalloc.get_traced_memory()
-    tracemalloc.stop()
-
-    assert summary["backupSucceeded"] is True
-    assert backup_peak_bytes < 8 * 1024 * 1024, (
-        f"full backup() peak {backup_peak_bytes} bytes exceeded 8 MiB bound for 16 MiB artifact"
-    )
-
     base_url = pg.owner.rsplit("/", 1)[0]
+    src_db_name = f"aiagent_r17_src_{os.urandom(4).hex()}"
     target_db_name = f"aiagent_r17_16m_{os.urandom(4).hex()}"
     with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
+        admin_c.execute(f'CREATE DATABASE "{src_db_name}"')
         admin_c.execute(f'CREATE DATABASE "{target_db_name}"')
+    src_dsn = f"{base_url}/{src_db_name}"
     target_dsn = f"{base_url}/{target_db_name}"
+    with psycopg.connect(pg.owner, autocommit=True) as owner_c:
+        sc_row = owner_c.execute(
+            "SELECT schema_version, min_compatible_reader, min_compatible_writer, restore_incarnation "
+            "FROM agent.schema_control WHERE singleton"
+        ).fetchone()
+    assert sc_row is not None
+    with psycopg.connect(src_dsn, autocommit=True) as src_c:
+        src_c.execute("CREATE SCHEMA agent")
+        src_c.execute(
+            "CREATE TABLE agent.schema_control ("
+            "singleton BOOLEAN PRIMARY KEY DEFAULT TRUE, "
+            "schema_version INTEGER NOT NULL, "
+            "min_compatible_reader INTEGER NOT NULL, "
+            "min_compatible_writer INTEGER NOT NULL, "
+            "restore_incarnation INTEGER NOT NULL DEFAULT 1)"
+        )
+        src_c.execute(
+            "INSERT INTO agent.schema_control (singleton, schema_version, min_compatible_reader, "
+            "min_compatible_writer, restore_incarnation) VALUES (TRUE, %s, %s, %s, %s)",
+            sc_row,
+        )
+
+    bdir = tmp_path / "b_large_16m"
     art_out = tmp_path / "large_art_restored"
     try:
+        tracemalloc.start()
+        tracemalloc.reset_peak()
+        summary = backup(
+            paths,
+            src_dsn,
+            bdir,
+            artifact_dirs={"blobs": art_dir},
+            db_format="logical",
+            keyring={"k1": k1},
+            active_key_id="k1",
+        )
+        _, backup_peak_bytes = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        assert summary["backupSucceeded"] is True
+        assert backup_peak_bytes < 8 * 1024 * 1024, (
+            f"full backup() peak {backup_peak_bytes} bytes exceeded 8 MiB bound for 16 MiB artifact"
+        )
+
         tracemalloc.start()
         tracemalloc.reset_peak()
         report = restore(
@@ -924,9 +949,12 @@ def test_r17_large_dump_and_artifact_bounded_streaming_memory(
                 restored_sha.update(blk)
         assert restored_sha.hexdigest() == expected_art_hex
     finally:
+        if tracemalloc.is_tracing():
+            tracemalloc.stop()
         with psycopg.connect(f"{base_url}/postgres", autocommit=True) as admin_c:
-            admin_c.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
-                (target_db_name,),
-            )
-            admin_c.execute(f'DROP DATABASE IF EXISTS "{target_db_name}"')
+            for _dbn in (src_db_name, target_db_name):
+                admin_c.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (_dbn,),
+                )
+                admin_c.execute(f'DROP DATABASE IF EXISTS "{_dbn}"')
