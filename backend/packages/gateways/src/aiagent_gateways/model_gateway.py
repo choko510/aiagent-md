@@ -59,6 +59,44 @@ from .tombstone_authority import verify as verify_tombstones
 
 log = logging.getLogger("aiagent.model_gateway")
 
+PricingSource = Literal["OBSERVED", "ESTIMATED", "UNKNOWN", "VERIFIED_FREE"]
+
+PRICING_SOURCE_OBSERVED: PricingSource = "OBSERVED"
+PRICING_SOURCE_ESTIMATED: PricingSource = "ESTIMATED"
+PRICING_SOURCE_UNKNOWN: PricingSource = "UNKNOWN"
+PRICING_SOURCE_VERIFIED_FREE: PricingSource = "VERIFIED_FREE"
+
+COST_UNKNOWN_MODEL_BLOCKED = "COST_UNKNOWN_MODEL_BLOCKED"
+
+_VERIFIED_FREE_PROVIDER_NAMES: frozenset[str] = frozenset(
+    {
+        "fake",
+        "mock",
+        "local",
+        "ollama",
+        "lmstudio",
+        "vllm",
+        "llama.cpp",
+        "llamacpp",
+        "self_hosted",
+        "self-hosted",
+    }
+)
+_VERIFIED_FREE_PROVIDER_PREFIXES: tuple[str, ...] = (
+    "local:",
+    "local-",
+    "local_",
+    "ollama:",
+    "ollama-",
+    "ollama_",
+    "mock:",
+    "mock-",
+    "mock_",
+    "fake:",
+    "fake-",
+    "fake_",
+)
+
 
 class BackgroundExtractionUnknownError(RuntimeError):
     """Raised when a background memory extraction request was sent to a provider and its outcome is UNKNOWN."""
@@ -395,6 +433,8 @@ class ModelGateway:
         daily_micro_usd_limit: int | None = None,
         run_micro_usd_limit: int | None = None,
         governor: ResourceGovernor | None = None,
+        fallback_route_rate: RouteRates | None = None,
+        verified_free_models: set[str] | frozenset[str] | None = None,
     ) -> None:
         self.db, self.providers, self.routes = db, providers, routes
         self.consent = consent or set()
@@ -437,7 +477,12 @@ class ModelGateway:
         self.run_micro_usd_limit = (
             run_micro_usd_limit if run_micro_usd_limit is not None else _env_opt_int("AIAGENT_RUN_MAX_MICRO_USD")
         )
+        self.fallback_route_rate = fallback_route_rate
+        self.verified_free_models: frozenset[str] = frozenset(
+            m.strip().lower() for m in (verified_free_models or ()) if m and m.strip()
+        )
         self._attempt_routes: dict[str, Route] = {}
+        self._cost_ledger_meta: dict[str, dict[str, Any]] = {}
 
     def _resolve_mcp_specs(self, claim: Claim, stream: str, tool_names: list[str]) -> dict[str, ToolSpec]:
         if stream != "main" or self._mcp_authority is None or not any(t.startswith("mcp_") for t in tool_names):
@@ -628,7 +673,182 @@ class ModelGateway:
                 return "CAPABILITY"
         return None
 
-    def _cost_budget_exceeded(
+    def _is_verified_free(
+        self,
+        *,
+        route: Route | None = None,
+        provider_name: str = "",
+        model_name: str = "",
+        external_recipient: bool | None = None,
+    ) -> bool:
+        raw_provider = provider_name or (route.provider if route is not None else "")
+        p_name = raw_provider.strip().lower()
+        m_name = model_name.strip().lower()
+        rm_name = route.provider_model.strip().lower() if route is not None else ""
+        if self.verified_free_models:
+            candidates = {x for x in (m_name, rm_name, p_name) if x}
+            if p_name and m_name:
+                candidates.add(f"{p_name}:{m_name}")
+            if p_name and rm_name:
+                candidates.add(f"{p_name}:{rm_name}")
+            if candidates & self.verified_free_models:
+                return True
+        provider = self.providers.get(raw_provider) or self.embedding_providers.get(raw_provider)
+        if isinstance(provider, (FakeModelProvider, FakeEmbeddingProvider)):
+            return True
+        eff_ext = external_recipient
+        if eff_ext is None:
+            if route is not None and provider is not None:
+                try:
+                    eff_ext = bool(resolve_route_capability(route, provider).external_recipient)
+                except Exception:
+                    eff_ext = getattr(provider, "external_recipient", None)
+            elif provider is not None:
+                eff_ext = getattr(provider, "external_recipient", None)
+            elif raw_provider in self.catalog.providers_meta:
+                eff_ext = bool(self.catalog.providers_meta[raw_provider].external_recipient)
+        if eff_ext is False:
+            return True
+        return p_name in _VERIFIED_FREE_PROVIDER_NAMES or any(
+            p_name.startswith(pref) for pref in _VERIFIED_FREE_PROVIDER_PREFIXES
+        )
+
+    def _classify_pricing(
+        self,
+        *,
+        route: Route | None = None,
+        provider_name: str = "",
+        model_name: str = "",
+        rate: RouteRates | None = None,
+        external_recipient: bool | None = None,
+        usage_quality: str | None = None,
+        is_fallback_rate: bool = False,
+    ) -> PricingSource:
+        if rate is not None:
+            src_norm = (rate.source or "").strip().lower()
+            is_zero_rate = (
+                rate.input_micro_usd_per_1m == 0
+                and rate.output_micro_usd_per_1m == 0
+                and (rate.cached_input_micro_usd_per_1m or 0) == 0
+                and (rate.reasoning_micro_usd_per_1m or 0) == 0
+            )
+            if src_norm in ("verified_free", "verified-free", "free") or is_zero_rate:
+                return PRICING_SOURCE_VERIFIED_FREE
+            if usage_quality == "UNKNOWN":
+                return PRICING_SOURCE_UNKNOWN
+            if is_fallback_rate or src_norm in ("estimated", "fallback", "default_fallback"):
+                return PRICING_SOURCE_ESTIMATED
+            if usage_quality == "MEASURED":
+                return PRICING_SOURCE_OBSERVED
+            if usage_quality == "ESTIMATED":
+                return PRICING_SOURCE_ESTIMATED
+            return PRICING_SOURCE_OBSERVED if rate.observed_at else PRICING_SOURCE_ESTIMATED
+
+        if self._is_verified_free(
+            route=route,
+            provider_name=provider_name,
+            model_name=model_name,
+            external_recipient=external_recipient,
+        ):
+            return PRICING_SOURCE_VERIFIED_FREE
+        return PRICING_SOURCE_UNKNOWN
+
+    def _resolve_route_pricing(
+        self,
+        logical_model: str,
+        route: Route,
+        *,
+        external_recipient: bool | None = None,
+        usage_quality: str | None = None,
+        extra_model_keys: tuple[str, ...] = (),
+    ) -> tuple[RouteRates | None, PricingSource]:
+        rate = self.catalog.resolve_rate(logical_model, route, self.route_rates)
+        if rate is None:
+            for key in extra_model_keys:
+                rate = self.route_rates.get(f"{route.provider}:{key}") or self.route_rates.get(key)
+                if rate is not None:
+                    break
+        is_fallback = False
+        if (
+            rate is None
+            and self.fallback_route_rate is not None
+            and not self._is_verified_free(
+                route=route,
+                provider_name=route.provider,
+                model_name=logical_model,
+                external_recipient=external_recipient,
+            )
+        ):
+            rate = self.fallback_route_rate
+            is_fallback = True
+        pricing_source = self._classify_pricing(
+            route=route,
+            provider_name=route.provider,
+            model_name=logical_model,
+            rate=rate,
+            external_recipient=external_recipient,
+            usage_quality=usage_quality,
+            is_fallback_rate=is_fallback,
+        )
+        return rate, pricing_source
+
+    def _resolve_embedding_pricing(
+        self,
+        provider_name: str,
+        model_name: str,
+        canonical_version: str,
+        *,
+        external_recipient: bool | None = None,
+        usage_quality: str | None = None,
+    ) -> tuple[RouteRates | None, PricingSource]:
+        rate = self._resolve_embedding_rate(provider_name, model_name, canonical_version)
+        is_fallback = False
+        if (
+            rate is None
+            and self.fallback_route_rate is not None
+            and not self._is_verified_free(
+                provider_name=provider_name,
+                model_name=model_name or canonical_version,
+                external_recipient=external_recipient,
+            )
+        ):
+            rate = self.fallback_route_rate
+            is_fallback = True
+        pricing_source = self._classify_pricing(
+            provider_name=provider_name,
+            model_name=model_name or canonical_version,
+            rate=rate,
+            external_recipient=external_recipient,
+            usage_quality=usage_quality,
+            is_fallback_rate=is_fallback,
+        )
+        return rate, pricing_source
+
+    def _record_cost_ledger_meta(
+        self,
+        usage_key: str,
+        *,
+        pricing_source: PricingSource,
+        estimated_cost_micro_usd: int | None,
+        model: str,
+        provider: str,
+    ) -> None:
+        if len(self._cost_ledger_meta) >= 4096:
+            self._cost_ledger_meta.pop(next(iter(self._cost_ledger_meta)))
+        self._cost_ledger_meta[usage_key] = {
+            "usageKey": usage_key,
+            "pricingSource": pricing_source,
+            "estimatedCostMicroUsd": estimated_cost_micro_usd,
+            "model": model,
+            "provider": provider,
+        }
+
+    def cost_ledger_metadata(self, usage_key: str) -> dict[str, Any] | None:
+        """Return recorded pricing classification metadata for a metered usage key."""
+        entry = self._cost_ledger_meta.get(usage_key)
+        return dict(entry) if entry is not None else None
+
+    def _cost_budget_denial(
         self,
         c: Any,
         req: SealedModelRequest,
@@ -636,24 +856,41 @@ class ModelGateway:
         est_tokens: int,
         *,
         run_max_cost_micro_usd: int | None = None,
-    ) -> bool:
+    ) -> str | None:
         limits = [x for x in (self.run_micro_usd_limit, run_max_cost_micro_usd) if x is not None]
         effective_run_limit = min(limits) if limits else None
         if effective_run_limit is None and self.daily_micro_usd_limit is None:
-            return False
-        rate = self.catalog.resolve_rate(req.model, route, self.route_rates)
-        if rate is None:
-            return False
-        out_bound = self._effective_output_bound(req)
-        in_est = max(0, est_tokens - out_bound)
-        est_cost = rate.estimate_micro_usd(in_est, out_bound) or 0
+            return None
+        rate, pricing_source = self._resolve_route_pricing(req.model, route)
+        if pricing_source == PRICING_SOURCE_UNKNOWN:
+            log.warning(
+                "cost_guard: blocking unknown-priced model=%s provider=%s under active budget cap",
+                req.model,
+                route.provider,
+            )
+            return COST_UNKNOWN_MODEL_BLOCKED
+        if pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+            est_cost = 0
+        else:
+            if rate is None:
+                return COST_UNKNOWN_MODEL_BLOCKED
+            out_bound = self._effective_output_bound(req)
+            in_est = max(0, est_tokens - out_bound)
+            est_cost_opt = rate.estimate_micro_usd(in_est, out_bound)
+            if est_cost_opt is None:
+                return COST_UNKNOWN_MODEL_BLOCKED
+            est_cost = est_cost_opt
 
         def _sum_attempts_cost(rows: list[dict[str, Any]]) -> int:
             total = 0
             for r in rows:
                 mk = str(r["model_key"])
                 pk = str(r["provider_key"] or "")
-                r_rate = self.route_rates.get(mk) or (self.route_rates.get(f"{pk}:{mk}") if pk else None) or rate
+                r_rate = (self.route_rates.get(f"{pk}:{mk}") if pk else None) or self.route_rates.get(mk)
+                if r_rate is None and not self._is_verified_free(provider_name=pk, model_name=mk):
+                    r_rate = self.fallback_route_rate or rate
+                if r_rate is None:
+                    continue
                 if r["status_code"] == "COMPLETED" and r["usage_quality"] != "UNKNOWN":
                     total += r_rate.estimate_micro_usd(r["input_tokens"] or 0, r["output_tokens"] or 0) or 0
                 elif r["status_code"] in ("RESERVED", "STREAMING") or (
@@ -670,7 +907,7 @@ class ModelGateway:
                 (req.claim.tenant_id, req.claim.run_id),
             ).fetchall()
             if _sum_attempts_cost(run_rows) + est_cost > effective_run_limit:
-                return True
+                return "BUDGET_EXHAUSTED"
         if self.daily_micro_usd_limit is not None:
             day_rows = c.execute(
                 "SELECT model_key, provider_key, status_code, usage_quality,"
@@ -680,8 +917,28 @@ class ModelGateway:
                 (req.claim.tenant_id,),
             ).fetchall()
             if _sum_attempts_cost(day_rows) + est_cost > self.daily_micro_usd_limit:
-                return True
-        return False
+                return "BUDGET_EXHAUSTED"
+        return None
+
+    def _cost_budget_exceeded(
+        self,
+        c: Any,
+        req: SealedModelRequest,
+        route: Route,
+        est_tokens: int,
+        *,
+        run_max_cost_micro_usd: int | None = None,
+    ) -> bool:
+        return (
+            self._cost_budget_denial(
+                c,
+                req,
+                route,
+                est_tokens,
+                run_max_cost_micro_usd=run_max_cost_micro_usd,
+            )
+            is not None
+        )
 
     def _admit(
         self,
@@ -805,14 +1062,22 @@ class ModelGateway:
                     else:
                         ordered_routes = select_ordered_routes(usable_routes, self._breaker)
                         chosen_route = ordered_routes[0]
-                        if not cached and (
-                            run["model_calls"] + 1 > run["max_model_calls"]
-                            or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
-                            or self._cost_budget_exceeded(
-                                c, req, chosen_route, est_tokens, run_max_cost_micro_usd=run.get("max_cost_micro_usd")
-                            )
-                        ):
-                            reason = "BUDGET_EXHAUSTED"
+                        if not cached:
+                            if (
+                                run["model_calls"] + 1 > run["max_model_calls"]
+                                or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
+                            ):
+                                reason = "BUDGET_EXHAUSTED"
+                            else:
+                                cost_denial = self._cost_budget_denial(
+                                    c,
+                                    req,
+                                    chosen_route,
+                                    est_tokens,
+                                    run_max_cost_micro_usd=run.get("max_cost_micro_usd"),
+                                )
+                                if cost_denial is not None:
+                                    reason = cost_denial
                 if reason is None and nli is not None:
                     from aiagent_context.models import SafeStop
 
@@ -967,6 +1232,13 @@ class ModelGateway:
                         req.identity(),
                     ),
                 )
+                self._record_cost_ledger_meta(
+                    f"model:{attempt_id}",
+                    pricing_source=PRICING_SOURCE_UNKNOWN,
+                    estimated_cost_micro_usd=None,
+                    model=req.model,
+                    provider=provider_key or "",
+                )
 
     def _tokenizer_models(self, logical_model: str) -> list[str]:
         """Provider model IDs for every route of a logical model, so reservations use the real tokenizer."""
@@ -1045,14 +1317,21 @@ class ModelGateway:
         message = {"kind": "assistant", "content": result.text, "tool_calls": result.tool_calls}
         fault("model_after_response")  # provider answered, HEAD not yet committed
         try:
-            await asyncio.to_thread(self._commit, req, key, attempt_id, est, message, usage, quality, provider_attempts)
+            pricing_source, est_micro_usd = await asyncio.to_thread(
+                self._commit, req, key, attempt_id, est, message, usage, quality, provider_attempts
+            )
         except control.ControlError as e:
             await asyncio.to_thread(self._release, req, attempt_id, est, "FAILED", usage, quality)
             raise _rpc(e) from None
         with self.db.conn() as c:
             stored = control.find_assistant(c, req.claim.tenant_id, req.claim.run_id, req.stream, key)
         assert stored is not None
-        return {"message": stored, "replayed": False}
+        return {
+            "message": stored,
+            "replayed": False,
+            "pricingSource": pricing_source,
+            "estimatedCostMicroUsd": est_micro_usd,
+        }
 
     def context_eligible(self, claim: Claim) -> dict[str, Any]:
         """Pre-admission eligibility for the normal worker.
@@ -1486,7 +1765,7 @@ class ModelGateway:
             if not usage:
                 usage = {"input_tokens": est - MAX_OUTPUT_TOKENS, "output_tokens": len(result.text) // 4 + 1}
             message = {"kind": "assistant", "content": result.text, "tool_calls": result.tool_calls}
-            await asyncio.to_thread(
+            pricing_source, est_micro_usd = await asyncio.to_thread(
                 self._commit,
                 req,
                 req.identity(),
@@ -1499,7 +1778,12 @@ class ModelGateway:
                 context,
                 payload,
             )
-            return {"message": message, "replayed": False}
+            return {
+                "message": message,
+                "replayed": False,
+                "pricingSource": pricing_source,
+                "estimatedCostMicroUsd": est_micro_usd,
+            }
         except BaseException as exc:
             cancelled = isinstance(exc, asyncio.CancelledError) or (
                 isinstance(exc, RpcError) and exc.code == "CANCELLED"
@@ -1541,24 +1825,25 @@ class ModelGateway:
         provider_attempts: int,
         context: ContextAdmission | None = None,
         context_payload: str = "",
-    ) -> None:
+    ) -> tuple[PricingSource, int | None]:
         selected_route = self._attempt_routes.pop(attempt_id, None) or self.routes[req.model][0]
         provider_key = selected_route.provider
-        rates = self.catalog.resolve_rate(req.model, selected_route, self.route_rates)
+        rates, pricing_source = self._resolve_route_pricing(req.model, selected_route, usage_quality=quality)
         in_units = usage.get("input_tokens")
         out_units = usage.get("output_tokens")
         cached_units = usage.get("cached_input_tokens")
         reasoning_units = usage.get("reasoning_tokens")
-        est_micro_usd = (
-            rates.estimate_micro_usd(
+        if pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+            est_micro_usd: int | None = 0
+        elif rates is not None and quality != "UNKNOWN":
+            est_micro_usd = rates.estimate_micro_usd(
                 in_units,
                 out_units,
                 cached_input_tokens=cached_units,
                 reasoning_tokens=reasoning_units,
             )
-            if rates is not None and quality != "UNKNOWN"
-            else None
-        )
+        else:
+            est_micro_usd = None
         with self.db.tx() as c:
             if context is not None:
                 run = control.check_current(c, req.claim, for_update=True)
@@ -1610,6 +1895,14 @@ class ModelGateway:
                 # HEAD, usage and dispatch completion commit together. A crash
                 # cannot report failure and charge a second time after success.
                 context.finish_tx(c, attempt_id, "COMPLETED")
+        self._record_cost_ledger_meta(
+            f"model:{attempt_id}",
+            pricing_source=pricing_source,
+            estimated_cost_micro_usd=est_micro_usd,
+            model=req.model,
+            provider=provider_key,
+        )
+        return pricing_source, est_micro_usd
 
     async def _cancelled(self, req: SealedModelRequest) -> str | None:
         def check() -> str | None:
@@ -1628,7 +1921,7 @@ class ModelGateway:
             return rej
         with self.db.conn() as c:
             try:
-                control.check_current(c, req.claim)
+                run = control.check_current(c, req.claim)
             except control.ControlError as e:
                 return e.code
             est_fallback = _estimate_request_tokens(
@@ -1636,8 +1929,15 @@ class ModelGateway:
                 tokenizer_models=[route.provider_model],
                 output_bound=self._effective_output_bound(req),
             )
-            if self._cost_budget_exceeded(c, req, route, est_fallback):
-                return "BUDGET_EXHAUSTED"
+            cost_denial = self._cost_budget_denial(
+                c,
+                req,
+                route,
+                est_fallback,
+                run_max_cost_micro_usd=run.get("max_cost_micro_usd"),
+            )
+            if cost_denial is not None:
+                return cost_denial
         return None
 
     async def _stream_with_retry(
@@ -1679,7 +1979,15 @@ class ModelGateway:
             if route_idx > 0:
                 rej = await asyncio.to_thread(self._recheck_fallback_route, req, route, msg_chars)
                 if rej is not None:
-                    if rej in ("CANCELLED", "PAUSED", "FENCED", "STALE_GOAL", "SCOPE_REVOKED", "BUDGET_EXHAUSTED"):
+                    if rej in (
+                        "CANCELLED",
+                        "PAUSED",
+                        "FENCED",
+                        "STALE_GOAL",
+                        "SCOPE_REVOKED",
+                        "BUDGET_EXHAUSTED",
+                        COST_UNKNOWN_MODEL_BLOCKED,
+                    ):
                         raise RpcError(rej)
                     continue
             self._attempt_routes[attempt_id] = route
@@ -1791,7 +2099,12 @@ class ModelGateway:
         )
         reason: str | None = None
         exc: Exception | None = None
-        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
+        embed_rate, embed_pricing_source = self._resolve_embedding_pricing(
+            provider_name,
+            model_name,
+            model_version,
+            external_recipient=external_recipient,
+        )
         with self.db.tx() as c:
             try:
                 run = control.check_current(c, claim, for_update=True)
@@ -1808,6 +2121,11 @@ class ModelGateway:
                         provider_name,
                     ),
                 ).fetchone()
+                has_cost_cap = (
+                    self.run_micro_usd_limit is not None
+                    or run.get("max_cost_micro_usd") is not None
+                    or self.daily_micro_usd_limit is not None
+                )
                 if (
                     consent_row is None
                     or not bool(consent_row["ok"])
@@ -1820,6 +2138,8 @@ class ModelGateway:
                     reason = "RECIPIENT_CONSENT"
                 elif self.require_known_rates and external_recipient and embed_rate is None:
                     reason = "PRICE_UNKNOWN"
+                elif has_cost_cap and embed_pricing_source == PRICING_SOURCE_UNKNOWN:
+                    reason = COST_UNKNOWN_MODEL_BLOCKED
                 elif (
                     run["model_calls"] + 1 > run["max_model_calls"]
                     or run["tokens_used"] + run["tokens_reserved"] + est_tokens > run["token_budget"]
@@ -1876,16 +2196,22 @@ class ModelGateway:
         reason_code: str | None = None,
         model_name: str = "",
         model_version: str = "",
-    ) -> None:
+    ) -> tuple[PricingSource, int | None]:
         in_units = usage.get("input_tokens")
         out_units = usage.get("output_tokens", 0) if quality != "UNKNOWN" else None
         used = (in_units or 0) + (out_units or 0) if quality != "UNKNOWN" else est_tokens
-        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
-        est_micro_usd = (
-            embed_rate.estimate_micro_usd(in_units, out_units or 0)
-            if embed_rate is not None and quality != "UNKNOWN"
-            else None
+        embed_rate, embed_pricing_source = self._resolve_embedding_pricing(
+            provider_name,
+            model_name,
+            model_version,
+            usage_quality=quality,
         )
+        if embed_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+            est_micro_usd: int | None = 0
+        elif embed_rate is not None and quality != "UNKNOWN":
+            est_micro_usd = embed_rate.estimate_micro_usd(in_units, out_units or 0)
+        else:
+            est_micro_usd = None
         with self.db.tx() as c:
             c.execute(
                 "UPDATE agent.runs SET tokens_reserved = greatest(0, tokens_reserved - %s),"
@@ -1916,6 +2242,14 @@ class ModelGateway:
                     est_micro_usd,
                 ),
             )
+        self._record_cost_ledger_meta(
+            f"embed:{attempt_id}",
+            pricing_source=embed_pricing_source,
+            estimated_cost_micro_usd=est_micro_usd,
+            model=model_name or model_version,
+            provider=provider_name,
+        )
+        return embed_pricing_source, est_micro_usd
 
     async def embed(
         self,
@@ -2032,7 +2366,7 @@ class ModelGateway:
                 "input_tokens": int(usage.get("input_tokens", est_tokens)),
                 "output_tokens": int(usage.get("output_tokens", 0)),
             }
-            await asyncio.to_thread(
+            embed_pricing_source, est_micro_usd = await asyncio.to_thread(
                 self._finish_embed,
                 claim,
                 attempt_id=attempt_id,
@@ -2051,6 +2385,8 @@ class ModelGateway:
                 "dimensions": dims,
                 "provider": cap.provider,
                 "usage": clean_usage,
+                "pricingSource": embed_pricing_source,
+                "estimatedCostMicroUsd": est_micro_usd,
             }
         finally:
             if self.governor is not None and emb_lease is not None:
@@ -2134,7 +2470,9 @@ class ModelGateway:
                 for r in day_rows:
                     mk = str(r["model_key"])
                     pk = str(r["provider_key"] or "")
-                    r_rate = self.route_rates.get(mk) or (self.route_rates.get(f"{pk}:{mk}") if pk else None)
+                    r_rate = (self.route_rates.get(f"{pk}:{mk}") if pk else None) or self.route_rates.get(mk)
+                    if r_rate is None and not self._is_verified_free(provider_name=pk, model_name=mk):
+                        r_rate = self.fallback_route_rate
                     if r_rate is None:
                         continue
                     if r["status_code"] == "COMPLETED" and r["usage_quality"] != "UNKNOWN":
@@ -2219,7 +2557,7 @@ class ModelGateway:
 
         last_err: ProviderError | None = None
         for route in ordered_routes:
-            rate = self.catalog.resolve_rate(chosen_model, route, self.route_rates)
+            rate, est_pricing_source = self._resolve_route_pricing(chosen_model, route)
             est_in_tokens = (
                 _TOKEN_ESTIMATOR.count_tokens(
                     prompt_text_for_est,
@@ -2229,12 +2567,27 @@ class ModelGateway:
                 + 8 * len(clean_messages)
                 + 16
             )
-            if rate is not None:
-                est_cost = rate.estimate_micro_usd(est_in_tokens, eff_max_output) or 0
-                if est_cost > eff_max_cost:
-                    raise RpcError("BUDGET_EXHAUSTED", "STUDIO_COST_CAP_EXCEEDED")
-                if self.daily_micro_usd_limit is not None and daily_spent + est_cost > self.daily_micro_usd_limit:
-                    raise RpcError("BUDGET_EXHAUSTED", "TENANT_DAILY_BUDGET_EXCEEDED")
+            if est_pricing_source == PRICING_SOURCE_UNKNOWN:
+                log.warning(
+                    "cost_guard: blocking unknown-priced studio model=%s provider=%s under cost cap=%s",
+                    chosen_model,
+                    route.provider,
+                    eff_max_cost,
+                )
+                raise RpcError(COST_UNKNOWN_MODEL_BLOCKED, "STUDIO_COST_UNKNOWN_MODEL")
+            if est_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+                est_cost = 0
+            else:
+                if rate is None:
+                    raise RpcError(COST_UNKNOWN_MODEL_BLOCKED, "STUDIO_COST_UNKNOWN_MODEL")
+                est_cost_opt = rate.estimate_micro_usd(est_in_tokens, eff_max_output)
+                if est_cost_opt is None:
+                    raise RpcError(COST_UNKNOWN_MODEL_BLOCKED, "STUDIO_COST_UNKNOWN_MODEL")
+                est_cost = est_cost_opt
+            if est_cost > eff_max_cost:
+                raise RpcError("BUDGET_EXHAUSTED", "STUDIO_COST_CAP_EXCEEDED")
+            if self.daily_micro_usd_limit is not None and daily_spent + est_cost > self.daily_micro_usd_limit:
+                raise RpcError("BUDGET_EXHAUSTED", "TENANT_DAILY_BUDGET_EXCEEDED")
 
             provider = self.providers[route.provider]
             gate = StreamPrivacyGate({}, self.secrets)
@@ -2286,10 +2639,31 @@ class ModelGateway:
                 raise RpcError(exc.code) from None
             clean_out = redact_secrets(raw_out)
 
+            usage_measured = (
+                result.usage.get("input_tokens") is not None or result.usage.get("output_tokens") is not None
+            )
+            studio_usage_quality = "MEASURED" if usage_measured else "ESTIMATED"
             in_tokens = int(result.usage.get("input_tokens") or est_in_tokens)
             out_tokens = int(result.usage.get("output_tokens") or (len(clean_out) // 4 + 1))
-            actual_cost = (rate.estimate_micro_usd(in_tokens, out_tokens) or 0) if rate is not None else 0
-            if actual_cost > eff_max_cost:
+            actual_pricing_source = self._classify_pricing(
+                route=route,
+                provider_name=route.provider,
+                model_name=chosen_model,
+                rate=rate,
+                usage_quality=studio_usage_quality,
+                is_fallback_rate=(
+                    rate is not None
+                    and self.fallback_route_rate is not None
+                    and rate is self.fallback_route_rate
+                ),
+            )
+            if actual_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+                actual_cost: int | None = 0
+            elif rate is not None:
+                actual_cost = rate.estimate_micro_usd(in_tokens, out_tokens)
+            else:
+                actual_cost = None
+            if actual_cost is not None and actual_cost > eff_max_cost:
                 raise RpcError("BUDGET_EXHAUSTED", "STUDIO_COST_CAP_EXCEEDED")
 
             duration_ms = int((time.monotonic() - started) * 1000)
@@ -2303,6 +2677,7 @@ class ModelGateway:
                     "outputTokens": out_tokens,
                     "totalTokens": in_tokens + out_tokens,
                     "estimatedCostMicroUsd": actual_cost,
+                    "pricingSource": actual_pricing_source,
                     "durationMs": duration_ms,
                     "provider": route.provider,
                     "model": chosen_model,
@@ -2668,21 +3043,38 @@ class ModelGateway:
             if self.require_provider_hard_cap and not bool(getattr(route, "provider_hard_cap_verified", False)):
                 raise RuntimeError("PROVIDER_HARD_CAP_UNVERIFIED")
 
-        # Rate lookup & require_known_rates
-        rate = self.catalog.resolve_rate(default_model, route, self.route_rates)
-        if rate is None:
-            rate = (
-                self.route_rates.get(f"{route.provider}:{upstream_model}")
-                or self.route_rates.get(upstream_model)
-                or self.route_rates.get(default_model)
-            )
+        # Rate lookup, pricing classification & fail-closed cost guard
+        rate, est_pricing_source = self._resolve_route_pricing(
+            default_model,
+            route,
+            external_recipient=external_recipient,
+            extra_model_keys=(upstream_model,),
+        )
         if self.require_known_rates and external_recipient and rate is None:
             raise RuntimeError("PRICE_UNKNOWN")
+        bg_has_budget_cap = (
+            self._memory_daily_micro_usd_limit() is not None or self.daily_micro_usd_limit is not None
+        )
+        if bg_has_budget_cap and est_pricing_source == PRICING_SOURCE_UNKNOWN:
+            log.warning(
+                "cost_guard: blocking unknown-priced background extraction model=%s provider=%s under budget cap",
+                default_model,
+                route.provider,
+            )
+            raise RuntimeError(COST_UNKNOWN_MODEL_BLOCKED)
 
         est_in = max(1, (len(system_prompt) + len(conversation_text)) // 4)
         est_out = 512
         est_tokens = est_in + est_out
-        est_cost = (rate.estimate_micro_usd(est_in, est_out) or 0) if rate is not None else 0
+        if est_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+            est_cost = 0
+        elif rate is not None:
+            est_cost_opt = rate.estimate_micro_usd(est_in, est_out)
+            if bg_has_budget_cap and est_cost_opt is None:
+                raise RuntimeError(COST_UNKNOWN_MODEL_BLOCKED)
+            est_cost = est_cost_opt if est_cost_opt is not None else 0
+        else:
+            est_cost = 0
 
         attempt_id: str | None = str(uuid7()) if (tenant_id and owner_user_id and workspace_id) else None
         cost_reserved = False
@@ -2833,7 +3225,25 @@ class ModelGateway:
                 quality = "ESTIMATED"
                 in_units = est_in
                 out_units = max(1, len(res_text) // 4)
-            actual_micro_usd = rate.estimate_micro_usd(in_units, out_units) if rate is not None else None
+            actual_pricing_source = self._classify_pricing(
+                route=route,
+                provider_name=route.provider,
+                model_name=default_model,
+                rate=rate,
+                external_recipient=external_recipient,
+                usage_quality=quality,
+                is_fallback_rate=(
+                    rate is not None
+                    and self.fallback_route_rate is not None
+                    and rate is self.fallback_route_rate
+                ),
+            )
+            if actual_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+                actual_micro_usd: int | None = 0
+            elif rate is not None:
+                actual_micro_usd = rate.estimate_micro_usd(in_units, out_units)
+            else:
+                actual_micro_usd = None
 
             if has_run_anchor and attempt_id is not None:
                 with self.db.tx() as c:
@@ -2863,17 +3273,33 @@ class ModelGateway:
                             actual_micro_usd,
                         ),
                     )
-            if cost_reserved and tenant_id and attempt_id:
-                self._settle_background_cost(
-                    tenant_id=tenant_id,
-                    reservation_id=attempt_id,
-                    action="SETTLE",
-                    actual_micro_usd=actual_micro_usd if actual_micro_usd is not None else 0,
+                self._record_cost_ledger_meta(
+                    f"bg_extract:{attempt_id}",
+                    pricing_source=actual_pricing_source,
+                    estimated_cost_micro_usd=actual_micro_usd,
+                    model=default_model,
+                    provider=route.provider,
                 )
+            if cost_reserved and tenant_id and attempt_id:
+                if actual_pricing_source == PRICING_SOURCE_UNKNOWN or actual_micro_usd is None:
+                    self._settle_background_cost(
+                        tenant_id=tenant_id,
+                        reservation_id=attempt_id,
+                        action="UNKNOWN",
+                        actual_micro_usd=None,
+                    )
+                else:
+                    self._settle_background_cost(
+                        tenant_id=tenant_id,
+                        reservation_id=attempt_id,
+                        action="SETTLE",
+                        actual_micro_usd=actual_micro_usd,
+                    )
                 cost_reserved = False
             self._last_background_extraction_meta = {
                 "attempt_id": attempt_id,
                 "cost_micro_usd": actual_micro_usd,
+                "pricing_source": actual_pricing_source,
             }
             return res_text
         finally:
@@ -3058,7 +3484,12 @@ class ModelGateway:
         external_recipient = bool(
             getattr(cap, "external_recipient", getattr(provider, "external_recipient", provider_name != "fake"))
         )
-        embed_rate = self._resolve_embedding_rate(provider_name, model_name, model_version)
+        embed_rate, est_embed_pricing_source = self._resolve_embedding_pricing(
+            provider_name,
+            model_name,
+            model_version,
+            external_recipient=external_recipient,
+        )
         if external_recipient:
             if (tenant_id, provider_name) not in self.consent and ("*", provider_name) not in self.consent:
                 items = self._authorized_keyword_fallback(
@@ -3088,12 +3519,44 @@ class ModelGateway:
                     "retrievalMode": "keyword_fallback",
                     "usedKeywordFallback": True,
                     "reason": "PRICE_UNKNOWN",
+                    "pricingSource": est_embed_pricing_source,
                     "items": items,
                 }
 
+        search_has_budget_cap = (
+            self._memory_daily_micro_usd_limit() is not None or self.daily_micro_usd_limit is not None
+        )
+        if search_has_budget_cap and est_embed_pricing_source == PRICING_SOURCE_UNKNOWN:
+            log.warning(
+                "cost_guard: blocking unknown-priced embedding model=%s provider=%s under budget cap",
+                model_name,
+                provider_name,
+            )
+            items = self._authorized_keyword_fallback(
+                tenant_id=tenant_id,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                query=query,
+                top_k=top_k,
+                task_id=task_id,
+            )
+            return {
+                "retrievalMode": "keyword_fallback",
+                "usedKeywordFallback": True,
+                "reason": COST_UNKNOWN_MODEL_BLOCKED,
+                "pricingSource": PRICING_SOURCE_UNKNOWN,
+                "items": items,
+            }
+
         budget_task_id = billing_task_id or task_id
         est_embed_tokens = max(1, len(query) // 4 + 1)
-        est_embed_cost = (embed_rate.estimate_micro_usd(est_embed_tokens, 0) or 0) if embed_rate is not None else 0
+        if est_embed_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+            est_embed_cost = 0
+        elif embed_rate is not None:
+            est_embed_cost_opt = embed_rate.estimate_micro_usd(est_embed_tokens, 0)
+            est_embed_cost = est_embed_cost_opt if est_embed_cost_opt is not None else 0
+        else:
+            est_embed_cost = 0
         search_res_id = str(uuid7())
         search_cost_reserved = False
         dec, _gid, deny_reason = await asyncio.to_thread(
@@ -3178,15 +3641,41 @@ class ModelGateway:
             in_units = embed_usage.get("input_tokens")
             quality = "MEASURED" if in_units is not None else "ESTIMATED"
             eff_in = int(in_units) if in_units is not None else est_embed_tokens
-            actual_embed_cost = (embed_rate.estimate_micro_usd(eff_in, 0) or 0) if embed_rate is not None else 0
+            actual_embed_pricing_source = self._classify_pricing(
+                provider_name=provider_name,
+                model_name=model_name or model_version,
+                rate=embed_rate,
+                external_recipient=external_recipient,
+                usage_quality=quality,
+                is_fallback_rate=(
+                    embed_rate is not None
+                    and self.fallback_route_rate is not None
+                    and embed_rate is self.fallback_route_rate
+                ),
+            )
+            if actual_embed_pricing_source == PRICING_SOURCE_VERIFIED_FREE:
+                actual_embed_cost: int | None = 0
+            elif embed_rate is not None:
+                actual_embed_cost = embed_rate.estimate_micro_usd(eff_in, 0)
+            else:
+                actual_embed_cost = None
             if search_cost_reserved:
-                await asyncio.to_thread(
-                    self._settle_background_cost,
-                    tenant_id=tenant_id,
-                    reservation_id=search_res_id,
-                    action="SETTLE",
-                    actual_micro_usd=actual_embed_cost,
-                )
+                if actual_embed_pricing_source == PRICING_SOURCE_UNKNOWN or actual_embed_cost is None:
+                    await asyncio.to_thread(
+                        self._settle_background_cost,
+                        tenant_id=tenant_id,
+                        reservation_id=search_res_id,
+                        action="UNKNOWN",
+                        actual_micro_usd=None,
+                    )
+                else:
+                    await asyncio.to_thread(
+                        self._settle_background_cost,
+                        tenant_id=tenant_id,
+                        reservation_id=search_res_id,
+                        action="SETTLE",
+                        actual_micro_usd=actual_embed_cost,
+                    )
                 search_cost_reserved = False
             if budget_task_id:
                 with self.db.tx() as c:
@@ -3208,6 +3697,13 @@ class ModelGateway:
                             actual_embed_cost,
                         ),
                     )
+                self._record_cost_ledger_meta(
+                    f"bg_search:{search_res_id}",
+                    pricing_source=actual_embed_pricing_source,
+                    estimated_cost_micro_usd=actual_embed_cost,
+                    model=model_name or model_version,
+                    provider=provider_name,
+                )
 
             if not q_vec:
                 items = self._authorized_keyword_fallback(
@@ -3265,6 +3761,7 @@ class ModelGateway:
                 "retrievalMode": "pgvector_semantic",
                 "usedKeywordFallback": False,
                 "reason": "OK",
+                "pricingSource": actual_embed_pricing_source,
                 "items": hydrated_items,
             }
         except Exception as exc:
