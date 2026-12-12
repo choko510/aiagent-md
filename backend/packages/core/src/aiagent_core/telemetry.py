@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextvars
 import http.client
+import ipaddress
 import json
+import logging
 import os
 import queue
 import re
@@ -25,6 +27,7 @@ import time
 import urllib.parse
 from collections.abc import Awaitable, Callable, Iterable, Mapping, MutableMapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Protocol, Self
 
 from . import logging as core_logging
@@ -376,11 +379,175 @@ def build_otlp_json_payload(spans: list[CompletedSpan], service_name: str) -> di
     }
 
 
+_LOGGER = logging.getLogger("aiagent.telemetry")
+
+
+class OTLPEgressDeniedError(ValueError):
+    """Raised when an OTLP endpoint violates Egress Policy (fail-closed)."""
+
+    def __init__(self, message: str, *, host: str = "", reason: str = "host_not_allowlisted") -> None:
+        super().__init__(message)
+        self.host = host
+        self.reason = reason
+
+
 def _normalize_otlp_traces_url(endpoint: str) -> str:
     clean = endpoint.strip().rstrip("/")
     if not clean.endswith("/v1/traces"):
         clean = f"{clean}/v1/traces"
     return clean
+
+
+def _normalize_egress_host(raw_host: str) -> str:
+    h = raw_host.strip()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    if not h or not h.isascii() or any(ch in h for ch in "@/\\?#% \t\r\n") or h.endswith("."):
+        raise ValueError("invalid OTLP hostname")
+    h = h.lower()
+    try:
+        return str(ipaddress.ip_address(h))
+    except ValueError:
+        return h
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _parse_allowed_host_entry(entry: str) -> tuple[str | None, tuple[str, int] | None]:
+    raw = entry.strip()
+    if not raw or raw == "*":
+        return None, None
+    # Strip optional scheme if operator supplied e.g. https://collector.internal:4318
+    if "://" in raw:
+        parsed = urllib.parse.urlsplit(raw)
+        if not parsed.hostname:
+            return None, None
+        try:
+            norm = _normalize_egress_host(parsed.hostname)
+        except ValueError:
+            return None, None
+        if parsed.port is not None:
+            return None, (norm, int(parsed.port))
+        return norm, None
+    if raw.startswith("[") and "]:" in raw:
+        host_part, _, port_part = raw.rpartition(":")
+        if port_part.isdigit():
+            try:
+                return None, (_normalize_egress_host(host_part), int(port_part))
+            except ValueError:
+                return None, None
+    elif raw.count(":") == 1:
+        host_part, _, port_part = raw.partition(":")
+        if port_part.isdigit():
+            try:
+                return None, (_normalize_egress_host(host_part), int(port_part))
+            except ValueError:
+                return None, None
+    try:
+        return _normalize_egress_host(raw), None
+    except ValueError:
+        return None, None
+
+
+def _load_allowed_otlp_hosts(
+    allowed_hosts: Iterable[str] | None = None,
+) -> tuple[frozenset[str], frozenset[tuple[str, int]]]:
+    hosts: set[str] = set()
+    host_ports: set[tuple[str, int]] = set()
+
+    env_allowed = os.environ.get("AIAGENT_OTLP_ALLOWED_HOSTS", "")
+    raw_entries: list[str] = [part for part in env_allowed.split(",") if part.strip()]
+    if allowed_hosts is not None:
+        raw_entries.extend(str(item) for item in allowed_hosts)
+
+    for entry in raw_entries:
+        h, hp = _parse_allowed_host_entry(entry)
+        if h is not None:
+            hosts.add(h)
+        if hp is not None:
+            host_ports.add(hp)
+
+    # Also honor explicit non-wildcard destinations from AIAGENT_EGRESS_CONFIG_FILE / AIAGENT_EGRESS_CONFIG.
+    cfg_text = ""
+    cfg_file = os.environ.get("AIAGENT_EGRESS_CONFIG_FILE", "").strip()
+    if cfg_file:
+        try:
+            cfg_text = Path(cfg_file).read_text(encoding="utf-8")
+        except OSError:
+            cfg_text = ""
+    else:
+        cfg_text = os.environ.get("AIAGENT_EGRESS_CONFIG", "").strip()
+    if cfg_text:
+        try:
+            cfg_obj = json.loads(cfg_text)
+        except Exception:
+            cfg_obj = None
+        if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("destinations"), dict):
+            for dest in cfg_obj["destinations"].values():
+                if not isinstance(dest, dict):
+                    continue
+                raw_dest_host = str(dest.get("host", "")).strip()
+                if not raw_dest_host or raw_dest_host == "*":
+                    continue
+                try:
+                    norm_dest_host = _normalize_egress_host(raw_dest_host)
+                except ValueError:
+                    continue
+                raw_port = dest.get("port")
+                if isinstance(raw_port, int) and 1 <= raw_port <= 65535:
+                    host_ports.add((norm_dest_host, raw_port))
+                else:
+                    hosts.add(norm_dest_host)
+
+    return frozenset(hosts), frozenset(host_ports)
+
+
+def validate_otlp_endpoint(
+    endpoint: str,
+    *,
+    allowed_hosts: Iterable[str] | None = None,
+) -> tuple[str, str, str, int, str]:
+    """Validate an OTLP/HTTP endpoint against Egress Policy (fail-closed).
+
+    Allows loopback (`127.0.0.1`, `::1`, `localhost`) or explicitly allowlisted hosts
+    via `allowed_hosts`, `AIAGENT_OTLP_ALLOWED_HOSTS`, or `AIAGENT_EGRESS_CONFIG[_FILE]`.
+    Rejects embedded credentials and unallowlisted external hosts.
+    """
+    url = _normalize_otlp_traces_url(endpoint)
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("invalid OTLP HTTP endpoint")
+    try:
+        host = _normalize_egress_host(parsed.hostname)
+    except ValueError as exc:
+        raise OTLPEgressDeniedError("invalid OTLP endpoint host", host="", reason="invalid_host") from exc
+    if parsed.username is not None or parsed.password is not None:
+        raise OTLPEgressDeniedError(
+            f"OTLP endpoint for host {host!r} must not embed credentials in URL",
+            host=host,
+            reason="credentials_in_url",
+        )
+    try:
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError as exc:
+        raise ValueError("invalid OTLP endpoint port") from exc
+    if not _is_loopback_host(host):
+        allow_hosts, allow_host_ports = _load_allowed_otlp_hosts(allowed_hosts)
+        if host not in allow_hosts and (host, port) not in allow_host_ports:
+            raise OTLPEgressDeniedError(
+                f"OTLP endpoint host {host!r} is not allowlisted by egress policy",
+                host=host,
+                reason="host_not_allowlisted",
+            )
+    path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+    return url, parsed.scheme, host, port, path
 
 
 class OTLPHttpJsonExporter:
@@ -392,15 +559,14 @@ class OTLPHttpJsonExporter:
         *,
         timeout_s: float = 1.5,
         headers: Mapping[str, str] | None = None,
+        allowed_hosts: Iterable[str] | None = None,
     ) -> None:
-        self.url = _normalize_otlp_traces_url(endpoint)
-        parsed = urllib.parse.urlsplit(self.url)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError(f"invalid OTLP HTTP endpoint: {endpoint!r}")
-        self._scheme = parsed.scheme
-        self._host = parsed.hostname
-        self._port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        self._path = parsed.path + (f"?{parsed.query}" if parsed.query else "")
+        url, scheme, host, port, path = validate_otlp_endpoint(endpoint, allowed_hosts=allowed_hosts)
+        self.url = url
+        self._scheme = scheme
+        self._host = host
+        self._port = port
+        self._path = path
         self.timeout_s = max(0.1, float(timeout_s))
         self._headers = dict(headers) if headers else {}
         self.export_successes = 0
@@ -719,11 +885,13 @@ def configure_telemetry(
     batch_size: int = 64,
     flush_interval_s: float = 0.5,
     exporter: SpanExporter | None = None,
+    allowed_hosts: Iterable[str] | None = None,
 ) -> TelemetryRuntime:
     """Configure process-wide telemetry.
 
     By default, OTLP export is **disabled** unless `AIAGENT_OTEL_ENABLED=1` (or `enabled=True`)
-    AND `OTEL_EXPORTER_OTLP_ENDPOINT` (or `endpoint` / custom `exporter`) is provided.
+    AND `OTEL_EXPORTER_OTLP_ENDPOINT` (or `endpoint` / custom `exporter`) is provided and
+    permitted by Egress Policy (loopback or explicitly allowlisted).
     """
     global _RUNTIME
     eff_service = (
@@ -745,8 +913,29 @@ def configure_telemetry(
         active_exporter: SpanExporter | None = exporter
         if active_exporter is None and eff_endpoint:
             try:
-                active_exporter = OTLPHttpJsonExporter(eff_endpoint, timeout_s=timeout_s)
+                active_exporter = OTLPHttpJsonExporter(
+                    eff_endpoint,
+                    timeout_s=timeout_s,
+                    allowed_hosts=allowed_hosts,
+                )
+            except OTLPEgressDeniedError as exc:
+                core_logging.log(
+                    _LOGGER,
+                    logging.WARNING,
+                    "otlp endpoint rejected by egress policy",
+                    host=exc.host,
+                    reason=exc.reason,
+                )
+                core_metrics.record_gateway_call("otlp_exporter", "egress_denied")
+                active_exporter = None
             except ValueError:
+                core_logging.log(
+                    _LOGGER,
+                    logging.WARNING,
+                    "invalid otlp endpoint configured",
+                    reason="invalid_url",
+                )
+                core_metrics.record_gateway_call("otlp_exporter", "invalid_endpoint")
                 active_exporter = None
         if active_exporter is not None:
             processor = BoundedBatchSpanProcessor(

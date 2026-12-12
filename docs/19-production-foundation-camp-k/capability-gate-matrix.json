@@ -6,9 +6,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_h_sandbox_and_qa_closure"
+      "camp_g_sandbox_and_qa_closure"
     ],
-    "ownerCampaign": "CAMP-H"
+    "ownerCampaign": "CAMP-G"
   },
   {
     "featureId": "browser_live_observe",
@@ -28,9 +28,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_f_automation_closure"
+      "camp_h_change_intelligence_closure"
     ],
-    "ownerCampaign": "CAMP-F"
+    "ownerCampaign": "CAMP-H"
   },
   {
     "featureId": "connectors_generic",
@@ -39,9 +39,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_e_connector_hardening"
+      "camp_f_connector_hardening"
     ],
-    "ownerCampaign": "CAMP-E"
+    "ownerCampaign": "CAMP-F"
   },
   {
     "featureId": "device_control",
@@ -50,11 +50,14 @@
     "profile": "production",
     "category": "gated_by_contract",
     "unmetGates": [
-      "device_enabled",
-      "device_production_gates_met",
-      "device_gateway_wired"
+      "AIAGENT_DEVICE_ENABLED",
+      "AIAGENT_DEVICE_REAL_DRIVERS_ENABLED",
+      "AIAGENT_DEVICE_GATEWAY_ENDPOINT",
+      "AIAGENT_DEVICE_GATEWAY_RPC_KEY",
+      "AIAGENT_DEVICE_CONTROL_SIGNING_KEY",
+      "DEVICE_TRANSPORT_TLS_OR_TRUSTED_EDGE_PROXY"
     ],
-    "ownerCampaign": "CAMP-B"
+    "ownerCampaign": "CAMP-J"
   },
   {
     "featureId": "event_ingestion",
@@ -63,9 +66,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_f_event_ingestion_closure"
+      "camp_h_event_ingestion_closure"
     ],
-    "ownerCampaign": "CAMP-F"
+    "ownerCampaign": "CAMP-H"
   },
   {
     "featureId": "fake_embedding",
@@ -96,18 +99,23 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_f_intelligence_closure"
+      "camp_c_intelligence_closure"
     ],
-    "ownerCampaign": "CAMP-F"
+    "ownerCampaign": "CAMP-C"
   },
   {
     "featureId": "kanaria_asr_worker",
-    "allowed": true,
-    "reason": "ok",
+    "allowed": false,
+    "reason": "KANARIA_ASR_UNAVAILABLE",
     "profile": "production",
-    "category": "production_ready",
-    "unmetGates": [],
-    "ownerCampaign": "PR-175"
+    "category": "live_runtime_gated",
+    "unmetGates": [
+      "asr_enabled",
+      "asr_worker_mode",
+      "asr_worker_endpoint_configured",
+      "asr_worker_rpc_key_valid"
+    ],
+    "ownerCampaign": "CAMP-G"
   },
   {
     "featureId": "marketplace",
@@ -116,9 +124,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_g_marketplace_closure"
+      "camp_i_marketplace_closure"
     ],
-    "ownerCampaign": "CAMP-G"
+    "ownerCampaign": "CAMP-I"
   },
   {
     "featureId": "mcp_vault",
@@ -127,9 +135,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_g_mcp_vault_closure"
+      "camp_f_mcp_vault_closure"
     ],
-    "ownerCampaign": "CAMP-G"
+    "ownerCampaign": "CAMP-F"
   },
   {
     "featureId": "memory_autosave",
@@ -140,7 +148,7 @@
     "unmetGates": [
       "explicit_consent_and_privacy_contract"
     ],
-    "ownerCampaign": "CAMP-C"
+    "ownerCampaign": "CAMP-B"
   },
   {
     "featureId": "memory_semantic",
@@ -151,7 +159,7 @@
     "unmetGates": [
       "production_mem0_activation_context"
     ],
-    "ownerCampaign": "CAMP-C"
+    "ownerCampaign": "CAMP-B"
   },
   {
     "featureId": "multimodal_general",
@@ -162,16 +170,16 @@
     "unmetGates": [
       "isolated_parser_sandbox_or_asr_worker_rpc"
     ],
-    "ownerCampaign": "CAMP-H"
+    "ownerCampaign": "CAMP-G"
   },
   {
     "featureId": "universal_connectivity",
     "allowed": true,
     "reason": "ok",
     "profile": "production",
-    "category": "production_ready",
+    "category": "live_runtime_gated",
     "unmetGates": [],
-    "ownerCampaign": "PR-177"
+    "ownerCampaign": "CAMP-J"
   },
   {
     "featureId": "watch_auto_dispatch",
@@ -180,9 +188,9 @@
     "profile": "production",
     "category": "unimplemented_or_pending_campaign",
     "unmetGates": [
-      "camp_f_watch_runner_closure"
+      "camp_h_watch_runner_closure"
     ],
-    "ownerCampaign": "CAMP-F"
+    "ownerCampaign": "CAMP-H"
   },
   {
     "featureId": "web_extraction",
@@ -197,11 +205,14 @@
   },
   {
     "featureId": "x_connector_v2",
-    "allowed": true,
-    "reason": "ok",
+    "allowed": false,
+    "reason": "X_CONNECTOR_V2_UNAVAILABLE",
     "profile": "production",
-    "category": "production_ready",
-    "unmetGates": [],
-    "ownerCampaign": "PR-172"
+    "category": "live_runtime_gated",
+    "unmetGates": [
+      "x_vault_key_configured",
+      "sentinel_egress_proxy_configured"
+    ],
+    "ownerCampaign": "CAMP-H"
   }
 ]

@@ -3550,6 +3550,8 @@ def _decode_cell(value: Any, data_type: str = "") -> Any:
             return json.dumps(inner, ensure_ascii=False)
     if isinstance(value, list) and data_type == "ARRAY":
         return value
+    if data_type in ("json", "jsonb") and value is not None:
+        return json.dumps(value, ensure_ascii=False)
     if isinstance(value, (dict, list)):
         return json.dumps(value, ensure_ascii=False)
     return value

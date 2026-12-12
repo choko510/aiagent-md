@@ -22,6 +22,8 @@ from typing import Any, Literal
 
 from aiagent_context.tokenizer import ModelBoundTokenEstimator, tokenizer_for_model
 from aiagent_core import config, control
+from aiagent_core import metrics as core_metrics
+from aiagent_core import telemetry as core_telemetry
 from aiagent_core.control import Claim
 from aiagent_core.db import Database
 from aiagent_core.memory_tombstones import TombstoneLog
@@ -862,22 +864,26 @@ class ModelGateway:
         if effective_run_limit is None and self.daily_micro_usd_limit is None:
             return None
         rate, pricing_source = self._resolve_route_pricing(req.model, route)
+        ps_label = pricing_source.lower()
         if pricing_source == PRICING_SOURCE_UNKNOWN:
             log.warning(
                 "cost_guard: blocking unknown-priced model=%s provider=%s under active budget cap",
                 req.model,
                 route.provider,
             )
+            core_metrics.record_cost_guard_decision(ps_label, "deny_unknown_model")
             return COST_UNKNOWN_MODEL_BLOCKED
         if pricing_source == PRICING_SOURCE_VERIFIED_FREE:
             est_cost = 0
         else:
             if rate is None:
+                core_metrics.record_cost_guard_decision(ps_label, "deny_unknown_model")
                 return COST_UNKNOWN_MODEL_BLOCKED
             out_bound = self._effective_output_bound(req)
             in_est = max(0, est_tokens - out_bound)
             est_cost_opt = rate.estimate_micro_usd(in_est, out_bound)
             if est_cost_opt is None:
+                core_metrics.record_cost_guard_decision(ps_label, "deny_unknown_model")
                 return COST_UNKNOWN_MODEL_BLOCKED
             est_cost = est_cost_opt
 
@@ -907,6 +913,7 @@ class ModelGateway:
                 (req.claim.tenant_id, req.claim.run_id),
             ).fetchall()
             if _sum_attempts_cost(run_rows) + est_cost > effective_run_limit:
+                core_metrics.record_cost_guard_decision(ps_label, "deny_budget_exhausted")
                 return "BUDGET_EXHAUSTED"
         if self.daily_micro_usd_limit is not None:
             day_rows = c.execute(
@@ -917,7 +924,9 @@ class ModelGateway:
                 (req.claim.tenant_id,),
             ).fetchall()
             if _sum_attempts_cost(day_rows) + est_cost > self.daily_micro_usd_limit:
+                core_metrics.record_cost_guard_decision(ps_label, "deny_budget_exhausted")
                 return "BUDGET_EXHAUSTED"
+        core_metrics.record_cost_guard_decision(ps_label, "allow")
         return None
 
     def _cost_budget_exceeded(
@@ -1258,6 +1267,37 @@ class ModelGateway:
 
     # -------------------------------------------------------------------- main entry
     async def complete(
+        self, req: SealedModelRequest, on_delta: Callable[[str], Awaitable[None]] | None = None
+    ) -> dict[str, Any]:
+        with core_telemetry.start_span(
+            "gateway.model.complete",
+            kind="CLIENT",
+            tracer_name="aiagent.model_gateway",
+            attributes={
+                "gateway.name": "model_gateway",
+                "model.logical": req.model,
+                "model.stream": req.stream,
+            },
+        ) as span:
+            try:
+                res = await self._complete_impl(req, on_delta=on_delta)
+            except BaseException as exc:
+                status = (
+                    "denied"
+                    if isinstance(exc, RpcError)
+                    and exc.code in (COST_UNKNOWN_MODEL_BLOCKED, "BUDGET_EXHAUSTED", "POLICY_DENIED")
+                    else "error"
+                )
+                core_metrics.record_gateway_call("model_gateway", status)
+                raise
+            replayed = bool(res.get("replayed"))
+            span.set_attribute("model.replayed", replayed)
+            if res.get("pricingSource"):
+                span.set_attribute("model.pricing_source", str(res["pricingSource"]))
+            core_metrics.record_gateway_call("model_gateway", "replayed" if replayed else "ok")
+            return res
+
+    async def _complete_impl(
         self, req: SealedModelRequest, on_delta: Callable[[str], Awaitable[None]] | None = None
     ) -> dict[str, Any]:
         key = req.identity()
@@ -2292,7 +2332,9 @@ class ModelGateway:
                     lease_epoch=claim.lease_epoch,
                     deadline_s=deadline_ms / 1000.0,
                 )
+                core_metrics.record_resource_admission("allow")
             except ResourceExhaustedError as exc:
+                core_metrics.record_resource_admission("deny")
                 raise RpcError("RESOURCE_EXHAUSTED", exc.reason) from None
         try:
             attempt_id = await asyncio.to_thread(
@@ -3103,7 +3145,9 @@ class ModelGateway:
                     run_id=run_id or "memory-extract",
                     lease_epoch=0,
                 )
+                core_metrics.record_resource_admission("allow")
             except Exception:
+                core_metrics.record_resource_admission("deny")
                 if cost_reserved and tenant_id and attempt_id:
                     self._settle_background_cost(tenant_id=tenant_id, reservation_id=attempt_id, action="RELEASE")
                 raise
@@ -3592,7 +3636,9 @@ class ModelGateway:
                     lease_epoch=0,
                     deadline_s=3.0,
                 )
+                core_metrics.record_resource_admission("allow")
             except ResourceExhaustedError:
+                core_metrics.record_resource_admission("deny")
                 await asyncio.to_thread(
                     self._settle_background_cost,
                     tenant_id=tenant_id,
